@@ -2,33 +2,14 @@
 from __future__ import annotations
 
 import argparse
-from datetime import timedelta
 from pathlib import Path
 
-from subtitle_io import Subtitle, parse_srt_text
-
-
-def vtt_time(value: timedelta) -> str:
-    total_ms = int(round(value.total_seconds() * 1000))
-    hours, remainder = divmod(total_ms, 3_600_000)
-    minutes, remainder = divmod(remainder, 60_000)
-    seconds, milliseconds = divmod(remainder, 1_000)
-    return f"{hours:02}:{minutes:02}:{seconds:02}.{milliseconds:03}"
-
-
-def compose_vtt(subtitles: list[Subtitle]) -> str:
-    lines = ["WEBVTT", ""]
-    for subtitle in subtitles:
-        lines.append(f"{vtt_time(subtitle.start)} --> {vtt_time(subtitle.end)}")
-        lines.extend(subtitle.content.splitlines())
-        lines.append("")
-    return "\n".join(lines)
+from subtitle_io import checked_srt, compose_vtt
+from workflow_io import visible_files, write_text_atomic
 
 
 def convert_file(input_path: Path, output_path: Path) -> None:
-    subtitles = parse_srt_text(input_path.read_text(encoding="utf-8"))
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(compose_vtt(subtitles), encoding="utf-8")
+    write_text_atomic(output_path, compose_vtt(checked_srt(input_path)))
 
 
 def output_for(input_path: Path, input_dir: Path, output_dir: Path) -> Path:
@@ -50,7 +31,7 @@ def main() -> int:
 
     if input_path.is_dir():
         pattern = f"**/{args.glob}" if args.recursive else args.glob
-        input_files = sorted(input_path.glob(pattern))
+        input_files = visible_files(input_path, pattern)
         if not input_files:
             raise SystemExit(f"No SRT files matched {pattern!r} in {input_path}")
         for srt_path in input_files:

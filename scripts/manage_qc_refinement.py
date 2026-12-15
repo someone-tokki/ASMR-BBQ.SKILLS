@@ -3,15 +3,11 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from subtitle_io import parse_srt_text
-
-
-def now_utc() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+from workflow_io import now_utc
 
 
 def read_config(project_root: Path) -> dict[str, Any]:
@@ -63,7 +59,8 @@ def collect_srt_samples(directory: Path, pattern: str, *, max_files: int = 6, ma
     if not directory.exists():
         return []
     samples: list[dict[str, Any]] = []
-    for path in sorted(directory.glob(pattern))[:max_files]:
+    from workflow_io import visible_files
+    for path in visible_files(directory, pattern)[:max_files]:
         try:
             subtitles = parse_srt_text(path.read_text(encoding="utf-8"))
         except Exception:
@@ -87,9 +84,7 @@ def render_context_profile(config: dict[str, Any], *, mode: str, focus: str, use
     zh_srt_dir_text = str(paths.get("zh_srt_dir") or "")
     asr_dir = Path(asr_dir_text) if asr_dir_text else Path("__missing_asr_dir__")
     zh_srt_dir = Path(zh_srt_dir_text) if zh_srt_dir_text else Path("__missing_zh_srt_dir__")
-    final_dir = str(paths.get("final_dir") or "")
     script_path = str(paths.get("script_path") or "")
-    notes = config.get("notes", [])
     dlsite_info = load_dlsite_info(config)
 
     ja_samples = collect_srt_samples(asr_dir, "*.ja.asr.srt")
@@ -111,11 +106,7 @@ def render_context_profile(config: dict[str, Any], *, mode: str, focus: str, use
         f"- project_type: `{project_type}`",
         f"- output_format: `{settings.get('output_format', 'unknown')}`",
         f"- has_script: {'yes' if script_path else 'no'}",
-        f"- final_dir: `{final_dir or '未记录'}`",
     ]
-    if notes:
-        lines.extend(["- project_notes:"] + [f"  - {note}" for note in notes])
-
     if dlsite_info:
         lines.extend(
             [
@@ -134,8 +125,6 @@ def render_context_profile(config: dict[str, Any], *, mode: str, focus: str, use
         description = str(dlsite_info.get("description") or "").strip()
         if description:
             lines.extend(["- description:", f"  {description[:600]}"])
-        if dlsite_info.get("error"):
-            lines.append(f"- fetch_error: {dlsite_info['error']}")
 
     lines.extend(
         [
@@ -206,6 +195,13 @@ def build_manifest(config: dict[str, Any], round_dir: Path, *, mode: str, focus:
     zh_srt_dir = path_value(config, "paths", "zh_srt_dir")
     qc_model = path_value(config, "models", "qc_model") or path_value(config, "models", "translate_model")
     base_url = path_value(config, "models", "qc_base_url") or path_value(config, "models", "translate_base_url") or "http://127.0.0.1:8000/v1"
+    project_root = round_dir.parent.parent.resolve()
+    if (project_root / "run_profile.json").exists():
+        from manage_model_profile import load_effective_profile, resolve_stage
+        effective = resolve_stage(load_effective_profile(project_root), "qc")
+        if effective.get("disabled"):
+            raise SystemExit("Direct QC refinement requires a confirmed HTTP QC backend")
+        qc_model, base_url = effective["model"], effective["base_url"]
     qc_chunk_size = config.get("settings", {}).get("qc_chunk_size", 18)
     readability_max_cps = config.get("settings", {}).get("readability_max_cps", 10.0)
 
@@ -216,6 +212,7 @@ def build_manifest(config: dict[str, Any], round_dir: Path, *, mode: str, focus:
         "focus": focus,
         "user_guidance": user_guidance,
         "inputs": {
+            "project_root": str(project_root),
             "asr_dir": asr_dir,
             "zh_srt_dir": zh_srt_dir,
         },
@@ -230,6 +227,7 @@ def build_manifest(config: dict[str, Any], round_dir: Path, *, mode: str, focus:
             "qc_report": (round_dir / "qc_report.json").as_posix(),
             "qc_review": (round_dir / "qc_review.md").as_posix(),
             "qc_review_items": (round_dir / "qc_review_items.json").as_posix(),
+            "qc_closure": str(round_dir / "qc_closure_report.json"),
             "qc_apply_report": (round_dir / "qc_apply_report.json").as_posix(),
             "backup_dir": (round_dir / "backup").as_posix(),
             "validate_report": (round_dir / "validate_report.json").as_posix(),
@@ -258,7 +256,6 @@ def render_next_steps(manifest: dict[str, Any]) -> str:
     context = f"追加 QC 精修 mode={mode}; focus={focus or 'auto'}"
     if user_guidance:
         context += f"; user_guidance={user_guidance}"
-    api_key = "$TRANSLATE_API_KEY"
 
     return "\n".join(
         [
@@ -273,7 +270,7 @@ def render_next_steps(manifest: dict[str, Any]) -> str:
             f"  --asr-dir {shell_quote(inputs['asr_dir'])} \\",
             f"  --zh-dir {shell_quote(inputs['zh_srt_dir'])} \\",
             f"  --out {shell_quote(artifacts['qc_report'])} \\",
-            f"  --api-key {api_key} \\",
+            f"  --project-root {shell_quote(inputs['project_root'])} \\",
             f"  --base-url {shell_quote(models['base_url'])} \\",
             f"  --model {shell_quote(models['qc_model'])} \\",
             f"  --chunk-size {models['qc_chunk_size']} \\",
@@ -295,10 +292,19 @@ def render_next_steps(manifest: dict[str, Any]) -> str:
             "",
             "3. Agent reviews evidence and edits `qc_review_items.json`: set `decision` to `accept`, `reject`, or `defer`; set `replacement` when needed.",
             "",
-            "4. Dry-run accepted decisions:",
+            "4. Validate all decisions before the dry run.",
+            "",
+            "```bash",
+            "python scripts/validate_qc_closure.py \\",
+            f"  {shell_quote(artifacts['qc_report'])} {shell_quote(artifacts['qc_review_items'])} \\",
+            f"  --asr-dir {shell_quote(inputs['asr_dir'])} \\",
+            f"  --zh-dir {shell_quote(inputs['zh_srt_dir'])} \\",
+            f"  --json-out {shell_quote(artifacts['qc_closure'])}",
+            "```",
             "",
             "```bash",
             "python scripts/apply_qc_decisions.py \\",
+            f"  --closure-report {shell_quote(artifacts['qc_closure'])} \\",
             f"  {shell_quote(artifacts['qc_review_items'])} \\",
             f"  --zh-dir {shell_quote(inputs['zh_srt_dir'])} \\",
             f"  --json-out {shell_quote(artifacts['qc_apply_report'])}",
@@ -308,6 +314,7 @@ def render_next_steps(manifest: dict[str, Any]) -> str:
             "",
             "```bash",
             "python scripts/apply_qc_decisions.py \\",
+            f"  --closure-report {shell_quote(artifacts['qc_closure'])} \\",
             f"  {shell_quote(artifacts['qc_review_items'])} \\",
             f"  --zh-dir {shell_quote(inputs['zh_srt_dir'])} \\",
             "  --apply \\",

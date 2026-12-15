@@ -43,7 +43,7 @@ def shared_whisper_available() -> bool:
 
 def running_in_shared_whisper_python() -> bool:
     try:
-        return Path(sys.executable).resolve() == shared_whisper_python().resolve()
+        return Path(sys.prefix).resolve() == shared_whisper_venv().resolve()
     except OSError:
         return False
 

@@ -2,31 +2,14 @@
 from __future__ import annotations
 
 import argparse
-import json
-from datetime import timedelta
 from pathlib import Path
 
-from subtitle_io import Subtitle, compose_srt_text, parse_srt_text
+from subtitle_io import checked_srt, compose_srt_text, compose_vtt, read_subtitles
+from validate_subtitles import check_subtitles
+from workflow_io import digest, file_digest, read_json, visible_files, write_json, write_text_atomic
 
 
 OUTPUT_FORMATS = {"vtt", "srt", "both"}
-
-
-def vtt_time(value: timedelta) -> str:
-    total_ms = int(round(value.total_seconds() * 1000))
-    hours, remainder = divmod(total_ms, 3_600_000)
-    minutes, remainder = divmod(remainder, 60_000)
-    seconds, milliseconds = divmod(remainder, 1_000)
-    return f"{hours:02}:{minutes:02}:{seconds:02}.{milliseconds:03}"
-
-
-def compose_vtt(subtitles: list[Subtitle]) -> str:
-    lines = ["WEBVTT", ""]
-    for subtitle in subtitles:
-        lines.append(f"{vtt_time(subtitle.start)} --> {vtt_time(subtitle.end)}")
-        lines.extend(subtitle.content.splitlines())
-        lines.append("")
-    return "\n".join(lines)
 
 
 def rel(path: Path, base: Path) -> Path:
@@ -49,7 +32,7 @@ def output_paths(input_path: Path, input_root: Path, output_dir: Path, output_fo
 def collect_inputs(input_path: Path, pattern: str, recursive: bool) -> tuple[list[Path], Path]:
     if input_path.is_dir():
         glob_pattern = f"**/{pattern}" if recursive else pattern
-        files = sorted(path for path in input_path.glob(glob_pattern) if path.is_file())
+        files = visible_files(input_path, glob_pattern)
         if not files:
             raise SystemExit(f"No SRT files matched {glob_pattern!r} in {input_path}")
         return files, input_path
@@ -60,20 +43,43 @@ def collect_inputs(input_path: Path, pattern: str, recursive: bool) -> tuple[lis
     return [input_path], input_path.parent
 
 
-def export_file(input_path: Path, input_root: Path, output_dir: Path, output_format: str, overwrite: bool) -> list[dict]:
-    subtitles = parse_srt_text(input_path.read_text(encoding="utf-8"))
-    written: list[dict] = []
-    for output_path in output_paths(input_path, input_root, output_dir, output_format):
-        if output_path.exists() and not overwrite:
-            written.append({"input": input_path.as_posix(), "output": output_path.as_posix(), "status": "skipped_exists"})
-            continue
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        if output_path.suffix.lower() == ".vtt":
-            output_path.write_text(compose_vtt(subtitles), encoding="utf-8")
-        else:
-            output_path.write_text(compose_srt_text(subtitles), encoding="utf-8")
-        written.append({"input": input_path.as_posix(), "output": output_path.as_posix(), "status": "wrote"})
-    return written
+def export_files(inputs, input_root, output_dir, output_format, overwrite):
+    root = output_dir.resolve()
+    provenance = root.parent / f".{root.name}.subtitle_exports.json"
+    ledger = read_json(provenance) if provenance.exists() else {}
+    jobs = {}
+    for source in inputs:
+        cues = checked_srt(source)
+        if any(issue.level == "error" for issue in check_subtitles(source, cues)):
+            raise ValueError(f"Invalid reviewed subtitles: {source}")
+        for target in output_paths(source, input_root, output_dir, output_format):
+            if target.is_symlink() or not target.resolve().is_relative_to(root) or source.resolve() == target.resolve():
+                raise ValueError(f"Unsafe export target: {target}")
+            key = target.resolve().relative_to(root).as_posix().casefold()
+            entry = ledger.get(key, {})
+            if key in jobs or (target.exists() and entry.get("source_id") != digest(str(source.resolve()))):
+                raise ValueError(f"Unverified or conflicting delivery name: {target}")
+            if target.exists() and file_digest(target) != entry.get("sha256"):
+                raise ValueError(f"Final subtitle edited outside this export: {target}")
+            if target.exists() and not overwrite and cues != read_subtitles(target):
+                raise ValueError(f"Existing export differs, specify --overwrite: {target}")
+            jobs[key] = source, target, cues
+    results = []
+    for key, (source, target, cues) in jobs.items():
+        status = "skipped_exists"
+        if overwrite or not target.exists():
+            write_text_atomic(target, (compose_vtt if target.suffix == ".vtt" else compose_srt_text)(cues))
+            status = "wrote"
+        if read_subtitles(target) != cues:
+            raise ValueError(f"Export verification failed: {target}")
+        ledger[key] = {"source_id": digest(str(source.resolve())), "sha256": file_digest(target)}
+        results.append({"input": str(source), "output": str(target), "status": status})
+    write_json(provenance, ledger)
+    return results
+
+
+def export_file(input_path, input_root, output_dir, output_format, overwrite):
+    return export_files([input_path], input_root, output_dir, output_format, overwrite)
 
 
 def main() -> int:
@@ -91,9 +97,7 @@ def main() -> int:
     output_dir = Path(args.output_dir)
     input_files, input_root = collect_inputs(input_path, args.glob, args.recursive)
 
-    results: list[dict] = []
-    for srt_path in input_files:
-        results.extend(export_file(srt_path, input_root, output_dir, args.format, args.overwrite))
+    results = export_files(input_files, input_root, output_dir, args.format, args.overwrite)
 
     for item in results:
         print(f"{item['status'].upper()} {item['output']}")
@@ -107,8 +111,7 @@ def main() -> int:
     }
     if args.json_out:
         json_path = Path(args.json_out)
-        json_path.parent.mkdir(parents=True, exist_ok=True)
-        json_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        write_json(json_path, report)
         print(f"WROTE {json_path}")
 
     return 0

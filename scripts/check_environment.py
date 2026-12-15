@@ -11,11 +11,18 @@ import sys
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from resolve_asr_route import (
+    dedupe_urls,
+    existing_asr_files as valid_asr_files,
+    local_url,
+    platform_asr_candidates as route_candidates,
+    probe_audio_transcriptions,
+)
 from shared_asr_env import shared_whisper_available, shared_whisper_python
+from workflow_io import now_utc
 
 
 STATUSES = ("OK", "WARN", "FAIL")
@@ -23,9 +30,14 @@ OUTPUT_FORMATS = {"vtt", "srt", "both"}
 OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1"
 OPENAI_COMPATIBLE_BASE_URL = "http://127.0.0.1:8000/v1"
 LMSTUDIO_BASE_URL = "http://127.0.0.1:1234/v1"
-PLATFORM_ASR_CANDIDATES = [OPENAI_COMPATIBLE_BASE_URL, LMSTUDIO_BASE_URL, OLLAMA_BASE_URL]
-ASR_ENDPOINT_EXISTS_CODES = {400, 401, 403, 405, 415, 422}
+
+
 REQUIRED_SCRIPTS = [
+    "asmr_subtitle.py",
+    "asr_segments.py",
+    "workflow_io.py",
+    "track_scope.py",
+    "media_inputs.py",
     "transcribe_mlx.py",
     "batch_transcribe_mlx.py",
     "asr_resume.py",
@@ -93,10 +105,6 @@ class Check:
     def __post_init__(self) -> None:
         if self.status not in STATUSES:
             raise ValueError(f"Invalid status: {self.status}")
-
-
-def now_utc() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
 def repo_root() -> Path:
@@ -252,12 +260,7 @@ def existing_asr_files(config: dict[str, Any] | None) -> list[Path]:
     paths = config.get("paths", {})
     if not isinstance(paths, dict):
         return []
-    files: list[Path] = []
-    for key in ("asr_dir", "promo_asr_dir"):
-        path = resolve_path(str(paths.get(key, "")).strip())
-        if path and path.exists() and path.is_dir():
-            files.extend(sorted(path.glob("*.ja.asr.srt")))
-    return files
+    return valid_asr_files([Path(paths[k]).expanduser() for k in ("asr_dir", "promo_asr_dir") if paths.get(k)])
 
 
 def effective_asr_backend(config: dict[str, Any] | None) -> str:
@@ -270,57 +273,11 @@ def effective_asr_backend(config: dict[str, Any] | None) -> str:
 def default_base_url_for_backend(backend: str) -> str:
     if backend == "ollama":
         return OLLAMA_BASE_URL
-    return OPENAI_COMPATIBLE_BASE_URL
+    return LMSTUDIO_BASE_URL if backend == "lmstudio" else OPENAI_COMPATIBLE_BASE_URL
 
 
-def normalize_base_url(value: str) -> str:
-    return value.strip().rstrip("/")
-
-
-def dedupe_urls(values: list[str]) -> list[str]:
-    urls: list[str] = []
-    seen: set[str] = set()
-    for value in values:
-        normalized = normalize_base_url(value)
-        if normalized and normalized not in seen:
-            urls.append(normalized)
-            seen.add(normalized)
-    return urls
-
-
-def audio_transcriptions_url(base_url: str) -> str:
-    return normalize_base_url(base_url) + "/audio/transcriptions"
-
-
-def probe_audio_transcriptions(base_url: str, timeout: float = 1.0) -> dict[str, Any]:
-    url = audio_transcriptions_url(base_url)
-    request = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            status_code = getattr(response, "status", 200)
-        return {"base_url": normalize_base_url(base_url), "ok": True, "status_code": status_code, "detail": f"GET {url} -> HTTP {status_code}"}
-    except urllib.error.HTTPError as exc:
-        ok = exc.code in ASR_ENDPOINT_EXISTS_CODES
-        return {"base_url": normalize_base_url(base_url), "ok": ok, "status_code": exc.code, "detail": f"GET {url} -> HTTP {exc.code}"}
-    except Exception as exc:
-        return {"base_url": normalize_base_url(base_url), "ok": False, "status_code": None, "detail": f"Cannot reach {url}: {exc}"}
-
-
-def platform_asr_candidates(config: dict[str, Any] | None) -> list[str]:
-    models = config.get("models", {}) if config else {}
-    values: list[str] = []
-    translate_base_url = str(models.get("translate_base_url", "")).strip()
-    if translate_base_url:
-        values.append(translate_base_url)
-    translate_backend = str(models.get("translate_backend", "")).strip().lower()
-    if translate_backend == "ollama":
-        values.append(OLLAMA_BASE_URL)
-    elif translate_backend == "lmstudio":
-        values.append(LMSTUDIO_BASE_URL)
-    elif translate_backend in {"omlx", "openai-compatible", "auto", ""}:
-        values.append(OPENAI_COMPATIBLE_BASE_URL)
-    values.extend(PLATFORM_ASR_CANDIDATES)
-    return dedupe_urls(values)
+def platform_asr_candidates(config):
+    return route_candidates(argparse.Namespace(platform_base_url=[]), config or {})
 
 
 def explicit_asr_candidates(config: dict[str, Any] | None) -> list[str]:
@@ -328,24 +285,17 @@ def explicit_asr_candidates(config: dict[str, Any] | None) -> list[str]:
     return dedupe_urls([str(models.get("asr_base_url", "")).strip()])
 
 
-def first_working_asr_api(candidates: list[str], timeout: float = 1.0) -> tuple[str, list[dict[str, Any]]]:
-    probes: list[dict[str, Any]] = []
-    for base_url in candidates:
-        result = probe_audio_transcriptions(base_url, timeout=timeout)
-        probes.append(result)
-        if result["ok"]:
-            return result["base_url"], probes
-    return "", probes
-
-
-def auto_asr_api_available(config: dict[str, Any] | None) -> tuple[str, str, list[dict[str, Any]]]:
-    platform_base_url, platform_probes = first_working_asr_api(platform_asr_candidates(config))
-    if platform_base_url:
-        return "local-platform-asr-api", platform_base_url, platform_probes
-    explicit_base_url, explicit_probes = first_working_asr_api(explicit_asr_candidates(config))
-    if explicit_base_url:
-        return "local-asr-api", explicit_base_url, platform_probes + explicit_probes
-    return "", "", platform_probes + explicit_probes
+def auto_asr_api_available(config):
+    candidates = platform_asr_candidates(config)
+    probes = []
+    for url in dedupe_urls(candidates + explicit_asr_candidates(config)):
+        if not local_url(url):
+            continue
+        probe = probe_audio_transcriptions(url)
+        probes.append(probe)
+        if probe["ok"]:
+            return ("local-platform-asr-api" if url in candidates else "local-asr-api"), url, probes
+    return "", "", probes
 
 
 def check_platform(config: dict[str, Any] | None) -> list[Check]:
@@ -440,13 +390,13 @@ def check_backend_recommendation(config: dict[str, Any] | None) -> list[Check]:
     return checks
 
 
-def check_asr_recommendation(config: dict[str, Any] | None, *, require_asr: bool) -> list[Check]:
+def check_asr_recommendation(config: dict[str, Any] | None, *, require_asr: bool, discovery=None, skip_api=False) -> list[Check]:
     configured = configured_asr_backend(config)
     platform_default = default_asr_backend_for_platform(config)
     effective = effective_asr_backend(config)
     asr_files = existing_asr_files(config)
     mlx_found = module_available("mlx_whisper")
-    detected_auto_backend, detected_auto_base_url, auto_probes = auto_asr_api_available(config)
+    detected_auto_backend, detected_auto_base_url, auto_probes = discovery if discovery is not None else auto_asr_api_available(config)
     checks = [
         Check(
             "asr",
@@ -475,6 +425,9 @@ def check_asr_recommendation(config: dict[str, Any] | None, *, require_asr: bool
         if detected_auto_backend:
             recommended_status = "OK"
             recommended_message = f"{detected_auto_backend} at {detected_auto_base_url}"
+        elif skip_api and not require_asr:
+            recommended_status = "WARN"
+            recommended_message = "ASR endpoint discovery skipped"
         elif whisper_available_anywhere():
             recommended_status = "OK"
             recommended_message = "python-whisper fallback"
@@ -497,6 +450,8 @@ def check_asr_recommendation(config: dict[str, Any] | None, *, require_asr: bool
             recommended_status = "FAIL" if require_asr else "WARN"
             recommended_message = "local-asr-api missing asr_base_url"
             recommended_detail = "Explicit local ASR API route requires asr_base_url or --asr-base-url."
+        elif skip_api:
+            recommended_status, recommended_message, recommended_detail = "WARN", effective, "API checks skipped"
         else:
             probe = probe_audio_transcriptions(explicit_base_url)
             recommended_status = "OK" if probe["ok"] else ("FAIL" if require_asr else "WARN")
@@ -533,7 +488,7 @@ def check_scripts() -> list[Check]:
     return checks
 
 
-def check_imports(config: dict[str, Any] | None, *, require_asr: bool) -> list[Check]:
+def check_imports(config: dict[str, Any] | None, *, require_asr: bool, discovery=None, skip_api=False) -> list[Check]:
     checks: list[Check] = []
     for dep in CORE_IMPORTS:
         name = dep["module"]
@@ -550,8 +505,8 @@ def check_imports(config: dict[str, Any] | None, *, require_asr: bool) -> list[C
 
     asr_files = existing_asr_files(config)
     effective = effective_asr_backend(config)
-    detected_auto_backend, _, _ = auto_asr_api_available(config)
-    auto_will_need_python = effective in {"local-platform-asr-api", "auto"} and not detected_auto_backend
+    detected_auto_backend, _, _ = discovery if discovery is not None else auto_asr_api_available(config)
+    auto_will_need_python = effective in {"local-platform-asr-api", "auto"} and not detected_auto_backend and (require_asr or not skip_api)
     whisper_needed = (
         effective in {"python-whisper", "whisper", "openai-whisper"} or auto_will_need_python
     ) and (require_asr or (bool(config) and not asr_files))
@@ -638,7 +593,7 @@ def install_missing_python_packages(*, dry_run: bool) -> list[Check]:
     return checks
 
 
-def check_external_tools(config: dict[str, Any] | None, *, require_asr: bool) -> list[Check]:
+def check_external_tools(config: dict[str, Any] | None, *, require_asr: bool, discovery=None, skip_api=False) -> list[Check]:
     checks: list[Check] = []
     paths = config.get("paths", {}) if config else {}
     project_type = str(config.get("project_type", "")) if config else ""
@@ -659,8 +614,8 @@ def check_external_tools(config: dict[str, Any] | None, *, require_asr: bool) ->
     ffmpeg_path = shutil.which("ffmpeg")
     asr_backend = effective_asr_backend(config)
     asr_files = existing_asr_files(config)
-    detected_auto_backend, _, _ = auto_asr_api_available(config)
-    auto_will_need_python = asr_backend in {"local-platform-asr-api", "auto"} and not detected_auto_backend
+    detected_auto_backend, _, _ = discovery if discovery is not None else auto_asr_api_available(config)
+    auto_will_need_python = asr_backend in {"local-platform-asr-api", "auto"} and not detected_auto_backend and (require_asr or not skip_api)
     ffmpeg_required = (
         asr_backend in {"python-whisper", "whisper", "openai-whisper"} or auto_will_need_python
     ) and (require_asr or (bool(config) and not asr_files))
@@ -915,7 +870,7 @@ def main() -> int:
     parser.add_argument("--translate-base-url", default="", help="Override the configured OpenAI-compatible base URL.")
     parser.add_argument("--api-key", default="", help="Optional API key for the /models reachability check. The value is never printed.")
     parser.add_argument("--timeout", type=float, default=2.0, help="API reachability timeout in seconds.")
-    parser.add_argument("--skip-api", action="store_true", help="Skip local translation API reachability check.")
+    parser.add_argument("--skip-api", action="store_true", help="Skip ASR and translation API probes.")
     parser.add_argument("--require-asr", action="store_true", help="Treat missing ASR backend/files as blocking because new ASR will be run.")
     parser.add_argument("--strict-paths", action="store_true", help="Treat missing generated/work directories as FAIL instead of WARN.")
     parser.add_argument("--install-missing-python", action="store_true", help="Install missing installable Python packages into the active interpreter with pip.")
@@ -924,17 +879,19 @@ def main() -> int:
     args = parser.parse_args()
 
     config, checks = check_config(find_config(args.config))
+    discovery = ("", "", [])
+    if not args.skip_api and effective_asr_backend(config) in {"auto", "local-platform-asr-api"}:
+        discovery = auto_asr_api_available(config)
     checks.extend(check_platform(config))
     checks.extend(check_backend_recommendation(config))
-    checks.extend(check_asr_recommendation(config, require_asr=args.require_asr))
+    checks.extend(check_asr_recommendation(config, require_asr=args.require_asr, discovery=discovery, skip_api=args.skip_api))
     checks.extend(check_scripts())
     if args.install_missing_python or args.dry_run_install:
         checks.extend(install_missing_python_packages(dry_run=args.dry_run_install))
-        checks.extend(check_imports(config, require_asr=args.require_asr))
-    else:
-        checks.extend(check_imports(config, require_asr=args.require_asr))
+    checks.extend(check_imports(config, require_asr=args.require_asr, discovery=discovery, skip_api=args.skip_api))
+    if not (args.install_missing_python or args.dry_run_install):
         checks.extend(check_dependency_install_plan())
-    checks.extend(check_external_tools(config, require_asr=args.require_asr))
+    checks.extend(check_external_tools(config, require_asr=args.require_asr, discovery=discovery, skip_api=args.skip_api))
     checks.extend(check_config_paths(config, strict_paths=args.strict_paths))
     checks.extend(
         check_api(

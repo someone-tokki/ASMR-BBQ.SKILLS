@@ -9,7 +9,12 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from asr_resume import srt_is_complete
+from media_inputs import local_url
+from check_preflight import canonical_asr, load_profile, validate
+from track_scope import approved_stems
 from shared_asr_env import shared_whisper_available, shared_whisper_python
+from workflow_io import visible_files
 
 
 PLATFORM_ASR_CANDIDATES = [
@@ -17,7 +22,7 @@ PLATFORM_ASR_CANDIDATES = [
     "http://127.0.0.1:1234/v1",
     "http://127.0.0.1:11434/v1",
 ]
-ASR_ENDPOINT_EXISTS_CODES = {400, 401, 403, 405, 415, 422}
+ASR_ENDPOINT_EXISTS_CODES = {400, 405, 415, 422}
 
 
 def read_config(path: Path | None) -> dict[str, Any]:
@@ -41,10 +46,11 @@ def existing_asr_files(paths: list[Path]) -> list[Path]:
     files: list[Path] = []
     for path in paths:
         if path.exists() and path.is_dir():
-            files.extend(sorted(path.glob("*.ja.asr.srt")))
+            files.extend(visible_files(path, "*.ja.asr.srt"))
         elif path.exists() and path.is_file() and path.name.endswith(".ja.asr.srt"):
             files.append(path)
-    return files
+    files = sorted({p.resolve() for p in files if not p.name.startswith("._")})
+    return files if all(srt_is_complete(p) for p in files) else []
 
 
 def module_available(name: str) -> bool:
@@ -78,7 +84,7 @@ def audio_transcriptions_url(base_url: str) -> str:
     return normalize_base_url(base_url) + "/audio/transcriptions"
 
 
-def probe_audio_transcriptions(base_url: str, timeout: float) -> dict[str, Any]:
+def probe_audio_transcriptions(base_url: str, timeout: float = 1.0) -> dict[str, Any]:
     url = audio_transcriptions_url(base_url)
     request = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
     try:
@@ -117,7 +123,7 @@ def platform_asr_candidates(args: argparse.Namespace, config: dict[str, Any]) ->
     elif translate_backend in {"omlx", "openai-compatible", "auto", ""}:
         values.append("http://127.0.0.1:8000/v1")
     values.extend(PLATFORM_ASR_CANDIDATES)
-    return dedupe_urls(values)
+    return [value for value in dedupe_urls(values) if local_url(value)]
 
 
 def first_working_asr_api(candidates: list[str], timeout: float) -> tuple[str, list[dict[str, Any]]]:
@@ -144,6 +150,34 @@ def build_route(args: argparse.Namespace) -> dict[str, Any]:
             asr_paths.append(path)
     asr_files = existing_asr_files(asr_paths)
 
+    if args.config:
+        root = Path(args.config).expanduser()
+        root = root.parent if root.is_file() else root
+        if (root / "run_profile.json").exists():
+            run = load_profile(root)
+            if run.get("confirmed"):
+                errors = validate(run, "asr")
+                if errors:
+                    raise SystemExit(", ".join(errors))
+                confirmed = run["stages"]["asr"]
+                reuse = confirmed.get("reuse_existing") or confirmed["backend"] == "reuse_existing"
+                if approved_stems(run) != {p.name.removesuffix(".ja.asr.srt") for p in asr_files}:
+                    asr_files = []
+                if reuse and (not asr_files or args.require_new_asr):
+                    return {"status": "blocked", "decision": "reuse_requires_complete_asr",
+                            "asr_backend": "reuse_existing", "existing_asr_count": len(asr_files),
+                            "next_action": "Provide all confirmed ASR files or reconfirm a new ASR stage.",
+                            "blocked_reason": "New ASR is disabled by the confirmed reuse decision."}
+                configured_backend = canonical_asr(confirmed["backend"])
+                if not reuse:
+                    asr_files = []
+                    args = argparse.Namespace(**{**vars(args), "asr_model": confirmed["model"],
+                                                  "asr_base_url": confirmed.get("base_url", "")})
+                    if configured_backend == "auto":
+                        configured_backend = "local-asr-api" if args.asr_base_url else "python-whisper"
+    configured_backend = canonical_asr(configured_backend)
+    if configured_backend == "auto" and config.get("platform", {}).get("profile") == "macos-mlx":
+        configured_backend = "mlx_whisper"
     if asr_files and not args.require_new_asr:
         return {
             "status": "ok",
@@ -172,7 +206,9 @@ def build_route(args: argparse.Namespace) -> dict[str, Any]:
                 "blocked_reason": "",
             }
         explicit_asr_base_urls = dedupe_urls([args.asr_base_url, model_value(config, "asr_base_url")])
-        explicit_base_url, explicit_probes = first_working_asr_api(explicit_asr_base_urls, args.probe_timeout)
+        seen = {p["base_url"] for p in platform_probes}
+        explicit_base_url, explicit_probes = first_working_asr_api(
+            [url for url in explicit_asr_base_urls if local_url(url) and url not in seen], args.probe_timeout)
         if explicit_base_url:
             return {
                 "status": "ok",
@@ -227,7 +263,7 @@ def build_route(args: argparse.Namespace) -> dict[str, Any]:
         }
 
     if configured_backend in {"local-asr-api", "openai-audio", "local-service"}:
-        base_url = args.asr_base_url.strip() or model_value(config, "asr_base_url") or model_value(config, "translate_base_url") or "http://127.0.0.1:8000/v1"
+        base_url = args.asr_base_url.strip() or model_value(config, "asr_base_url") or "http://127.0.0.1:8000/v1"
         probe = probe_audio_transcriptions(base_url, args.probe_timeout)
         if not probe["ok"]:
             return {

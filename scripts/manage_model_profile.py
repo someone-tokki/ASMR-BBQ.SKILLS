@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from workflow_io import now_utc, read_json, write_json
 
 
 PROFILE_NAME = "model_profile.json"
@@ -54,10 +55,6 @@ DEFAULT_PROFILE = {
 }
 
 
-def now_utc() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-
-
 def profile_path(project_root: Path) -> Path:
     if project_root.name == PROFILE_NAME:
         return project_root
@@ -74,15 +71,6 @@ def run_profile_path(project_root: Path) -> Path:
     if project_root.name == "run_profile.json":
         return project_root
     return project_root / "run_profile.json"
-
-
-def read_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def deep_copy(value: Any) -> Any:
@@ -141,10 +129,9 @@ def merge_run_profile(profile: dict[str, Any], run_profile: dict[str, Any]) -> d
         if not source:
             continue
         stage_data = target.setdefault(stage_name, {})
-        for key in ("backend", "base_url", "model"):
-            value = source.get(key)
-            if value:
-                stage_data[key] = value
+        for key in ("backend", "base_url", "model", "tool", "tier", "reuse_existing", "model_class"):
+            if key in source:
+                stage_data[key] = source[key]
         if stage_name == "asr":
             stage_data.setdefault("interface", "/audio/transcriptions")
         else:
@@ -159,6 +146,23 @@ def merge_run_profile(profile: dict[str, Any], run_profile: dict[str, Any]) -> d
             "updated_at": now_utc(),
         }
     )
+    return profile
+
+
+def load_effective_profile(project_root: Path, from_config=True, from_run_profile=True):
+    profile = load_profile(project_root)
+    cfg = config_path(project_root)
+    if from_config and cfg.exists():
+        profile = merge_project_config(profile, read_json(cfg))
+    path = run_profile_path(project_root)
+    if from_run_profile and path.exists():
+        from check_preflight import load_profile as load_run, validate
+        run = load_run(project_root)
+        if run.get("confirmed"):
+            errors = validate(run, "all")
+            if errors:
+                raise SystemExit(", ".join(errors))
+            profile = merge_run_profile(profile, run)
     return profile
 
 
@@ -179,6 +183,9 @@ def resolve_stage(profile: dict[str, Any], stage: str) -> dict[str, Any]:
         "behavior_probe_required": bool(data.get("behavior_probe_required", True)),
         "require_non_thinking": bool(data.get("require_non_thinking", False)),
     }
+    if result["backend"] in {"mcp", "off", "none", "reuse_existing"} or data.get("tier") == "off" or data.get("reuse_existing"):
+        result.update(base_url="", tool=data.get("tool", ""), disabled=True)
+        return result
     if stage == "asr":
         result["model"] = result["model"] or str(defaults.get("asr_model") or "large-v3")
         result["base_url"] = result["base_url"] or str(defaults.get("asr_base_url") or "")
@@ -262,8 +269,10 @@ def main() -> int:
         profile = load_profile(root)
         run_path = Path(args.run_profile) if args.run_profile else run_profile_path(root)
         run_profile = read_json(run_path)
-        if run_profile.get("confirmed") is not True:
-            raise SystemExit(f"Run profile is not confirmed: {run_path}")
+        from check_preflight import validate
+        errors = validate({**run_profile, "_preflight_profile_root": str(run_path.resolve().parent)}, "all")
+        if errors:
+            raise SystemExit(", ".join(errors))
         profile = merge_run_profile(profile, run_profile)
         write_json(path, profile)
         print(path.as_posix())
@@ -294,8 +303,7 @@ def main() -> int:
         return 0
 
     profile = load_profile(root)
-    if args.from_config and config_path(root).exists():
-        profile = merge_project_config(profile, read_json(config_path(root)))
+    profile = load_effective_profile(root, args.from_config)
     stage = resolve_stage(profile, args.stage)
     if args.json:
         print(json.dumps(stage, ensure_ascii=False, indent=2))

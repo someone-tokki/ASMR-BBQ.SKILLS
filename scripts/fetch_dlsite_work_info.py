@@ -6,12 +6,13 @@ import html
 import json
 import re
 import sys
-from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+from workflow_io import now_utc
 
 
 RJ_RE = re.compile(r"\b(RJ\d{6,10})\b", re.IGNORECASE)
@@ -51,10 +52,6 @@ class PageMetadataParser(HTMLParser):
             self.title_parts.append(data)
         elif self._json_ld_depth:
             self.json_ld_texts.append(data)
-
-
-def now_utc() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
 def extract_work_id(value: str) -> str:

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 from collections import Counter
 from pathlib import Path
@@ -13,9 +12,11 @@ from review_qc_report import (
     EVIDENCE_LEVELS,
     FORMAL_DECISIONS,
     HIGH_RISK_CATEGORIES,
+    load_verified_report,
     normalize_report,
     read_json,
 )
+from workflow_io import digest, file_digest, write_json
 
 
 def normalize_decision(value: object) -> str:
@@ -133,6 +134,12 @@ def validate_items(expected: list[dict[str, Any]], reviewed: list[dict[str, Any]
         replacement = text(reviewed_item.get("replacement")) or text(reviewed_item.get("corrected_zh"))
         review_method = text(reviewed_item.get("review_method"))
         errors_for_item: list[str] = []
+        frozen = ("file", "index", "problem", "suggest", "start", "end", "current_ja", "current_zh",
+                  "context_before", "context_after")
+        if reviewed_item.get("zh_path") or any(reviewed_item.get(k) != expected_item.get(k) for k in frozen):
+            errors_for_item.append("QC target or original evidence changed.")
+        if any(not line.strip() for line in replacement.splitlines()):
+            errors_for_item.append("Replacement contains a blank subtitle separator.")
         effective_decision = decision
         if decision not in FORMAL_DECISIONS:
             errors_for_item.append("Decision must be accept, reject, or defer.")
@@ -173,8 +180,9 @@ def validate_items(expected: list[dict[str, Any]], reviewed: list[dict[str, Any]
         result_items.append(
             {
                 "issue_id": issue_id,
-                "file": text(reviewed_item.get("file")) or text(expected_item.get("file")),
-                "index": reviewed_item.get("index", expected_item.get("index")),
+                "file": expected_item["file"],
+                "index": expected_item["index"],
+                "review_sha256": digest(reviewed_item),
                 "decision": decision,
                 "effective_decision": effective_decision,
                 "status": status,
@@ -197,7 +205,7 @@ def validate_items(expected: list[dict[str, Any]], reviewed: list[dict[str, Any]
     for file_name, index in sorted(target for target, count in ready_targets.items() if count > 1):
         errors.append(f"Multiple accepted decisions target {file_name} subtitle {index}.")
         for item in result_items:
-            if (text(item["file"]), int(item["index"] or 0)) == (file_name, index) and item["apply_allowed"]:
+            if item["apply_allowed"] and (text(item["file"]), int(item["index"] or 0)) == (file_name, index):
                 item["apply_allowed"] = False
                 item["status"] = "invalid"
                 item["errors"].append("Multiple accepted decisions target the same subtitle.")
@@ -231,14 +239,15 @@ def main() -> int:
     parser.add_argument("--manual-review-md", help="Write deferred items to this Markdown path.")
     args = parser.parse_args()
 
-    expected = [item.__dict__ for item in normalize_report(read_json(Path(args.qc_report)), asr_dir=Path(args.asr_dir) if args.asr_dir else None, zh_dir=Path(args.zh_dir) if args.zh_dir else None)]
+    original = load_verified_report(Path(args.qc_report), Path(args.asr_dir) if args.asr_dir else None, Path(args.zh_dir) if args.zh_dir else None)
+    expected = [item.__dict__ for item in normalize_report(original, asr_dir=Path(args.asr_dir) if args.asr_dir else None, zh_dir=Path(args.zh_dir) if args.zh_dir else None)]
     raw_reviewed = read_json(Path(args.review_items))
     if not isinstance(raw_reviewed, list) or not all(isinstance(item, dict) for item in raw_reviewed):
         raise SystemExit("review_items must be a JSON array of objects.")
     report, passed = validate_items(expected, raw_reviewed)
     out = Path(args.json_out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    report.update(qc_sha256=file_digest(Path(args.qc_report)), review_sha256=digest(raw_reviewed))
+    write_json(out, report)
     manual_json = Path(args.manual_review_json) if args.manual_review_json else out.with_name("qc_manual_review.json")
     manual_md = Path(args.manual_review_md) if args.manual_review_md else out.with_name("qc_manual_review.md")
     manual_json.write_text(json.dumps(report["manual_review_items"], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

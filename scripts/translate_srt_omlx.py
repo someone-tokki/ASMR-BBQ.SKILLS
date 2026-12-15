@@ -2,21 +2,22 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import re
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from tqdm import tqdm
 
-from subtitle_io import Subtitle, compose_srt_text, format_srt_timestamp, parse_srt_text
-from subtitle_chunking import Chunk, build_semantic_chunks, chunk_summary
 from preflight_gate import add_preflight_args, enforce_preflight
+from resolve_chunk_profile import apply_limits
+from subtitle_chunking import build_semantic_chunks, Chunk, chunk_summary
+from subtitle_io import checked_srt, compose_srt_text, format_srt_timestamp, Subtitle
+from track_scope import check_subtitles
+from workflow_io import digest, file_digest, now_utc, read_json, write_json, write_text_atomic
 
 
 SYSTEM_PROMPT = """你是专业的日译中 ASMR 字幕翻译器。
@@ -39,7 +40,7 @@ ALLOWED_FLAGS = {
     "needs_context",
 }
 
-PROMPT_VERSION = "translate-v2"
+PROMPT_VERSION = "translate-v3"
 
 PRESETS = {
     "safe": {
@@ -87,7 +88,9 @@ def simplify_source_text(text: str) -> str:
     repeated_noise = dominant > 0.45 or unique <= 12
     soundish = bool(re.search(r"[んあぁはハアぅうっッ♡아青]+", compact))
     if repeated_noise and soundish:
-        return "（長い喘ぎ声・キス音・耳舐め音。字幕では简短处理。）"
+        # Keep actual speech and punctuation. A repeated sound alone cannot
+        # establish which action produced it.
+        return re.sub(r"(.)\1{11,}", lambda match: match[1] * 6 + "…", text)
     return text
 
 
@@ -131,24 +134,36 @@ def extract_json_array(text: str) -> list[dict]:
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*", "", text)
         text = re.sub(r"\s*```$", "", text)
-    text = repair_json_array(text)
-    try:
-        return json.loads(text, strict=False)
-    except json.JSONDecodeError:
-        match = re.search(r"\[[\s\S]*\]", text)
-        if not match:
-            raise
-        return json.loads(repair_json_array(match.group(0)), strict=False)
+    parsed = json.loads(text)
+    if not isinstance(parsed, list) or any(not isinstance(row, dict) for row in parsed):
+        raise ValueError("Expected a JSON array of objects")
+    return parsed
 
 
-def repair_json_array(text: str) -> str:
-    """Handle common local-model JSON slips without accepting arbitrary prose."""
-    text = text.strip()
-    text = re.sub(r"}\s*{", "}, {", text)
-    text = re.sub(r"}\s*\n\s*{", "},\n{", text)
-    text = re.sub(r"}\s*\n\s*]", "}\n]", text)
-    text = re.sub(r",\s*]", "]", text)
-    return text
+def validated_translation(rows, indexes):
+    result, flags = {}, {}
+    for row in rows:
+        index, zh, tags = row.get("i"), row.get("zh"), row.get("flags", [])
+        if type(index) is not int or index not in indexes or index in result:
+            raise ValueError(f"Invalid, duplicate or unexpected translation index {index}")
+        if not isinstance(zh, str) or not zh.strip() or any(not line.strip() for line in zh.strip().splitlines()):
+            raise ValueError(f"Invalid translation at {index}")
+        if not isinstance(tags, list) or any(tag not in ALLOWED_FLAGS for tag in tags):
+            raise ValueError(f"Invalid flags at {index}")
+        result[index], flags[index] = zh.strip(), tags
+    if set(result) != set(indexes):
+        raise ValueError("Incomplete translation")
+    return result, flags
+
+
+def retry_response(call):
+    for attempt in range(3):
+        try:
+            return call()
+        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
+            if attempt == 2:
+                raise
+            time.sleep(0.25 * (attempt + 1))
 
 
 def translate_chunk(
@@ -196,29 +211,7 @@ def translate_chunk(
     data = post_json(url, api_key, payload, timeout)
     content = data["choices"][0]["message"].get("content", "")
     translated = extract_json_array(content)
-    result: dict[int, str] = {}
-    flags: dict[int, list[str]] = {}
-    for item in translated:
-        if "i" in item and "zh" in item:
-            index = int(item["i"])
-            result[index] = str(item["zh"]).strip()
-            raw_flags = item.get("flags", [])
-            if isinstance(raw_flags, list):
-                flags[index] = [str(flag).strip() for flag in raw_flags if str(flag).strip() in ALLOWED_FLAGS]
-            else:
-                flags[index] = []
-    missing = [item["i"] for item in items if int(item["i"]) not in result]
-    if missing:
-        raise ValueError(f"Missing translations for indexes: {missing}; raw={content[:500]}")
-    return result, flags
-
-
-def now_utc() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-
-
-def stable_json(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return validated_translation(translated, [item["i"] for item in items])
 
 
 def chunk_range(chunk: Chunk) -> tuple[int, int]:
@@ -244,70 +237,21 @@ def chunk_signature(
         "context_before": context_before,
         "context_after": context_after,
     }
-    return hashlib.sha256(stable_json(payload).encode("utf-8")).hexdigest()
+    return digest(payload)
 
 
 def chunk_cache_path(cache_dir: Path, *, chunk_no: int, start_i: int, end_i: int) -> Path:
     return cache_dir / f"chunk_{chunk_no:04d}_{start_i}-{end_i}.json"
 
 
-def load_cached_chunk(path: Path, signature: str) -> tuple[dict[int, str], dict[int, list[str]]] | None:
-    if not path.exists():
-        return None
+def load_cached_chunk(path, signature, indexes):
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    if data.get("status") != "ok" or data.get("signature") != signature:
-        return None
-    translations = {int(key): str(value) for key, value in data.get("translations", {}).items()}
-    flags = {int(key): list(value) for key, value in data.get("flags", {}).items()}
-    return translations, flags
-
-
-def write_cached_chunk(
-    path: Path,
-    *,
-    signature: str,
-    chunk: Chunk,
-    translations: dict[int, str],
-    flags: dict[int, list[str]],
-    model: str,
-    base_url: str,
-    settings: dict[str, Any],
-    duration_sec: float,
-) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(
-            {
-                "version": 1,
-                "status": "ok",
-                "signature": signature,
-                "prompt_version": PROMPT_VERSION,
-                "model": model,
-                "base_url": base_url.rstrip("/"),
-                "settings": settings,
-                "summary": chunk_summary(chunk),
-                "target_indexes": chunk.target_indexes,
-                "translations": {str(key): value for key, value in translations.items()},
-                "flags": {str(key): value for key, value in flags.items()},
-                "duration_sec": duration_sec,
-                "updated_at": now_utc(),
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-
-def write_profile(path: Path, data: dict[str, Any]) -> None:
-    if not path:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        data = read_json(path)
+        if data["status"] == "ok" and data["signature"] == signature and digest(data["rows"]) == data["sha256"]:
+            return validated_translation(data["rows"], indexes)
+    except (OSError, KeyError, ValueError, TypeError, AttributeError):
+        pass
+    return None
 
 
 def apply_preset(args: argparse.Namespace) -> None:
@@ -317,15 +261,6 @@ def apply_preset(args: argparse.Namespace) -> None:
     for key, value in preset.items():
         if getattr(args, key) is None:
             setattr(args, key, value)
-
-
-def completed_chunk_count(chunks: list[Chunk], translations: dict[int, str]) -> int:
-    return sum(1 for chunk in chunks if all(int(item["i"]) in translations for item in chunk.items))
-
-
-def progress_postfix(chunk: Chunk, total_subs: int, translated: int) -> str:
-    indexes = chunk.target_indexes
-    return f"subs {indexes[0]}-{indexes[-1]}/{total_subs} done {translated}/{total_subs}"
 
 
 def subtitle_to_item(sub: Subtitle) -> dict:
@@ -341,10 +276,10 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("input_srt")
     parser.add_argument("output_srt")
-    parser.add_argument("--model", default="Qwen2.5-32B-Instruct-GGUF-Q4_K_M")
-    parser.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
-    parser.add_argument("--api-key", required=True)
-    parser.add_argument("--preset", choices=sorted(PRESETS), default="fast")
+    parser.add_argument("--model")
+    parser.add_argument("--base-url")
+    parser.add_argument("--api-key")
+    parser.add_argument("--preset", choices=sorted(PRESETS))
     parser.add_argument("--chunk-size", type=int, default=None)
     parser.add_argument("--chunk-mode", choices=["dynamic", "fixed"], default=None)
     parser.add_argument("--min-chunk-size", type=int, default=None)
@@ -358,9 +293,11 @@ def main() -> int:
     parser.add_argument("--chunk-cache-dir", default="", help="Directory for resumable translation chunk cache. Defaults to <output_stem>.translate_chunks.")
     parser.add_argument("--no-resume", dest="resume", action="store_false", help="Ignore cached successful translation chunks.")
     parser.add_argument("--force", action="store_true", help="Rerun all translation chunks even if cached chunks exist.")
+    parser.add_argument("--overwrite-edited", action="store_true")
     parser.add_argument("--profile", default="", help="Write per-file translation timing profile JSON.")
     parser.add_argument("--plan-only", action="store_true", help="Build translation chunk manifest without calling the model.")
     parser.add_argument("--timeout", type=int, default=300)
+    parser.add_argument("--chunk-profile", help="JSON from resolve_chunk_profile.py")
     parser.add_argument("--model-class", default="", help="Optional model class hint, e.g. non_reasoning_instruct or reasoning.")
     parser.add_argument("--reasoning-token-budget", type=int, default=0, help="Minimum max_tokens budget for reasoning/hidden-thinking models. Prefer switching models instead of raising this for bulk translation.")
     parser.add_argument("--sleep", type=float, default=0.0)
@@ -368,215 +305,86 @@ def main() -> int:
     add_preflight_args(parser)
     parser.set_defaults(resume=True)
     args = parser.parse_args()
-    enforce_preflight(args, "translate")
+    profile = enforce_preflight(args, "translate")
+    args.preset = args.preset or profile.get("chunk_preset", "fast")
     apply_preset(args)
-
-    input_path = Path(args.input_srt)
-    output_path = Path(args.output_srt)
-    partial_path = output_path.with_suffix(output_path.suffix + ".partial.json")
-    flags_path = Path(args.flags_out) if args.flags_out else output_path.with_suffix(output_path.suffix + ".flags.json")
-    manifest_path = (
-        Path(args.manifest_out)
-        if args.manifest_out
-        else output_path.with_suffix(output_path.suffix + ".translate_manifest.json")
-    )
-    chunk_cache_dir = (
-        Path(args.chunk_cache_dir)
-        if args.chunk_cache_dir
-        else output_path.parent / f"{output_path.stem}.translate_chunks"
-    )
-    profile_path = Path(args.profile) if args.profile else None
+    apply_limits(args, "translate")
+    if min(args.context_before, args.context_after) < 0:
+        raise SystemExit("Negative context window")
+    src, out = Path(args.input_srt), Path(args.output_srt)
+    check_subtitles(profile, [src])
+    if out.name.endswith(".zh.srt") and out.name.removesuffix(".zh.srt") != src.name.removesuffix(".ja.asr.srt"):
+        raise SystemExit("Translation must retain the confirmed track name")
+    if out.resolve() == src.resolve():
+        raise SystemExit("Translation may not replace the source")
+    flags_path = Path(args.flags_out or str(out) + ".flags.json")
+    manifest_path = Path(args.manifest_out or str(out) + ".translate_manifest.json")
+    cache_dir = Path(args.chunk_cache_dir) if args.chunk_cache_dir else out.parent / f"{out.stem}.translate_chunks"
     started = time.monotonic()
-    subs = parse_srt_text(input_path.read_text(encoding="utf-8"))
-    translations: dict[int, str] = {}
-    flags: dict[int, list[str]] = {}
-    if partial_path.exists():
-        saved = json.loads(partial_path.read_text(encoding="utf-8"))
-        if isinstance(saved, dict) and "translations" in saved:
-            translations = {int(key): str(value) for key, value in saved.get("translations", {}).items()}
-            flags = {int(key): list(value) for key, value in saved.get("flags", {}).items()}
-        else:
-            translations = {int(key): str(value) for key, value in saved.items()}
-        print(f"RESUMED {len(translations)} translations from {partial_path}", flush=True)
-    url = args.base_url.rstrip("/") + "/chat/completions"
-    items = [subtitle_to_item(sub) for sub in subs]
-    chunks = build_semantic_chunks(
-        items,
-        mode=args.chunk_mode,
-        chunk_size=args.chunk_size,
-        min_chunk_size=args.min_chunk_size,
-        max_chunk_size=args.max_chunk_size,
-        target_chars=args.target_chars,
-        hard_chars=args.hard_chars,
-        halo=max(args.context_before, args.context_after),
-    )
-    total_chunks = len(chunks)
-    initial_chunks = completed_chunk_count(chunks, translations)
-    manifest = {
-        "version": 1,
-        "prompt_version": PROMPT_VERSION,
-        "input_srt": input_path.as_posix(),
-        "output_srt": output_path.as_posix(),
-        "chunk_cache_dir": chunk_cache_dir.as_posix(),
-        "settings": {
-            "preset": args.preset,
-            "chunk_mode": args.chunk_mode,
-            "chunk_size": args.chunk_size,
-            "min_chunk_size": args.min_chunk_size,
-            "max_chunk_size": args.max_chunk_size,
-            "target_chars": args.target_chars,
-            "hard_chars": args.hard_chars,
-            "context_before": args.context_before,
-            "context_after": args.context_after,
-            "model": args.model,
-            "base_url": args.base_url.rstrip("/"),
-        },
-        "chunks": [],
-    }
-    manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    src_hash = file_digest(src)
+    cues = checked_srt(src)
+    chunks = build_semantic_chunks([subtitle_to_item(c) for c in cues], mode=args.chunk_mode, chunk_size=args.chunk_size,
+        min_chunk_size=args.min_chunk_size, max_chunk_size=args.max_chunk_size, target_chars=args.target_chars,
+        hard_chars=args.hard_chars, halo=max(args.context_before, args.context_after))
+    settings = {key: getattr(args, key) for key in [*PRESETS[args.preset], "model", "base_url", "reasoning_token_budget"]}
+    settings.update(prompt=digest(SYSTEM_PROMPT), input_sha256=src_hash)
+    manifest = {"version": 3, "input_srt": str(src), "output_srt": str(out), "settings": settings,
+                "prompt_version": PROMPT_VERSION, "chunks": []}
+    jobs = []
+    for chunk in chunks:
+        before = chunk.context_before[-args.context_before:] if args.context_before else []
+        after = chunk.context_after[:args.context_after]
+        signature = chunk_signature(chunk=chunk, context_before=before, context_after=after,
+                                    model=args.model, base_url=args.base_url, settings=settings)
+        start, end = chunk_range(chunk)
+        cache = chunk_cache_path(cache_dir, chunk_no=chunk.chunk_no, start_i=start, end_i=end)
+        record = {**chunk_summary(chunk), "status": "planned", "signature": signature, "cache_path": str(cache)}
+        manifest["chunks"].append(record)
+        jobs.append((chunk, before, after, record, cache))
+    plan = out.with_suffix(out.suffix + ".translate_plan.json")
+    write_json(plan, manifest)
     if args.plan_only:
-        print(manifest_path)
+        print(plan)
         return 0
-
-    with tqdm(
-        total=total_chunks,
-        desc=input_path.name,
-        unit="chunk",
-        dynamic_ncols=True,
-        initial=initial_chunks,
-        position=args.progress_position,
-        bar_format="{l_bar}{bar:32}| {n_fmt}/{total_fmt} {unit} [{elapsed}<{remaining}, {rate_fmt}] {postfix}",
-    ) as progress:
-        chunk_durations: list[float] = []
-        cached_chunks = 0
-        retried_chunks = 0
-        for chunk in chunks:
-            if all(int(item["i"]) in translations for item in chunk.items):
-                summary = chunk_summary(chunk)
-                summary["status"] = "partial_json"
-                manifest["chunks"].append(summary)
-                continue
-            progress.set_postfix_str(progress_postfix(chunk, len(subs), len(translations)))
-            context_before = chunk.context_before[-args.context_before :] if args.context_before else []
-            context_after = chunk.context_after[: args.context_after] if args.context_after else []
-            signature = chunk_signature(
-                chunk=chunk,
-                context_before=context_before,
-                context_after=context_after,
-                model=args.model,
-                base_url=args.base_url,
-                settings=manifest["settings"],
-            )
-            start_i, end_i = chunk_range(chunk)
-            cache_path = chunk_cache_path(chunk_cache_dir, chunk_no=chunk.chunk_no, start_i=start_i, end_i=end_i)
-            cached = None if args.force or not args.resume else load_cached_chunk(cache_path, signature)
-            if cached:
-                cached_translations, cached_flags = cached
-                translations.update(cached_translations)
-                flags.update(cached_flags)
-                cached_chunks += 1
-                summary = chunk_summary(chunk)
-                summary["status"] = "cached"
-                summary["signature"] = signature
-                summary["cache_path"] = cache_path.as_posix()
-                manifest["chunks"].append(summary)
-                progress.update(1)
-                continue
-            last_error: Exception | None = None
-            chunk_started = time.monotonic()
-            attempt_count = 0
-            for attempt in range(1, 4):
-                attempt_count = attempt
-                try:
-                    translated, chunk_flags = translate_chunk(
-                        chunk.items,
-                        context_before,
-                        context_after,
-                        url=url,
-                        api_key=args.api_key,
-                model=args.model,
-                timeout=args.timeout,
-                reasoning_token_budget=args.reasoning_token_budget,
-            )
-                    translations.update(translated)
-                    flags.update(chunk_flags)
-                    break
-                except Exception as exc:
-                    last_error = exc
-                    indexes = chunk.target_indexes
-                    progress.write(f"RETRY {attempt} failed for {indexes[0]}-{indexes[-1]}: {exc}")
-                    time.sleep(1.5 * attempt)
-            else:
-                indexes = chunk.target_indexes
-                raise RuntimeError(f"Failed chunk {indexes[0]}-{indexes[-1]}") from last_error
-            duration_sec = time.monotonic() - chunk_started
-            chunk_durations.append(duration_sec)
-            if attempt_count > 1:
-                retried_chunks += 1
-            write_cached_chunk(
-                cache_path,
-                signature=signature,
-                chunk=chunk,
-                translations=translated,
-                flags=chunk_flags,
-                model=args.model,
-                base_url=args.base_url,
-                settings=manifest["settings"],
-                duration_sec=duration_sec,
-            )
-            summary = chunk_summary(chunk)
-            summary["status"] = "ok"
-            summary["signature"] = signature
-            summary["cache_path"] = cache_path.as_posix()
-            summary["duration_sec"] = duration_sec
-            summary["attempts"] = attempt_count
-            manifest["chunks"].append(summary)
-            manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            partial_path.write_text(
-                json.dumps({"translations": translations, "flags": flags}, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            progress.update(1)
-            progress.set_postfix_str(progress_postfix(chunk, len(subs), len(translations)))
+    old_hash = file_digest(out) if out.exists() else None
+    if out.exists() and out.stat().st_size:
+        prior = read_json(manifest_path) if manifest_path.exists() else {}
+        if old_hash != prior.get("output_sha256"):
+            if not args.overwrite_edited:
+                raise SystemExit(f"Edited or unverified translation: {out}. Use --overwrite-edited to back up and replace.")
+            from shutil import copy2
+            copy2(out, out.with_name(f"{out.name}.{old_hash[:12]}.bak"))
+    translations, flags = {}, {}
+    for chunk, before, after, record, cache in tqdm(jobs, unit="chunk", position=args.progress_position):
+        cached = (load_cached_chunk(cache, record["signature"], chunk.target_indexes)
+                  if args.resume and not args.force else None)
+        if cached:
+            values, tags = cached
+            record["status"] = "cached"
+        else:
+            values, tags = retry_response(lambda: translate_chunk(
+                chunk.items, before, after, url=args.base_url + "/chat/completions", api_key=args.api_key,
+                model=args.model, timeout=args.timeout, reasoning_token_budget=args.reasoning_token_budget))
+            rows = [{"i": i, "zh": text, "flags": tags.get(i, [])} for i, text in values.items()]
+            validated_translation(rows, chunk.target_indexes)
+            write_json(cache, {"signature": record["signature"], "status": "ok", "rows": rows, "sha256": digest(rows)})
+            record["status"] = "ok"
             if args.sleep:
                 time.sleep(args.sleep)
-
-    out_subs = []
-    missing_output = [sub.index for sub in subs if sub.index not in translations]
-    if missing_output:
-        raise RuntimeError(f"Missing final translations for indexes: {missing_output}")
-    for sub in subs:
-        zh = translations[sub.index]
-        out_subs.append(Subtitle(index=sub.index, start=sub.start, end=sub.end, content=zh))
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(compose_srt_text(out_subs), encoding="utf-8")
-    flags_path.parent.mkdir(parents=True, exist_ok=True)
-    flags_path.write_text(json.dumps(flags, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    if partial_path.exists():
-        partial_path.unlink()
-    finished = time.monotonic()
-    profile = {
-        "version": 1,
-        "stage": "translate",
-        "input_srt": input_path.as_posix(),
-        "output_srt": output_path.as_posix(),
-        "duration_sec": finished - started,
-        "chunks": total_chunks,
-        "cached_chunks": cached_chunks if "cached_chunks" in locals() else 0,
-        "retried_chunks": retried_chunks if "retried_chunks" in locals() else 0,
-        "avg_uncached_sec_per_chunk": (
-            sum(chunk_durations) / len(chunk_durations) if "chunk_durations" in locals() and chunk_durations else 0.0
-        ),
-        "settings": manifest["settings"],
-        "updated_at": now_utc(),
-    }
-    if profile_path:
-        write_profile(profile_path, profile)
-    manifest["profile"] = profile
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(output_path)
+        translations.update(values)
+        flags.update(tags)
+    text = compose_srt_text([Subtitle(c.index, c.start, c.end, translations[c.index]) for c in cues])
+    if file_digest(src) != src_hash or (file_digest(out) if out.exists() else None) != old_hash:
+        raise SystemExit("Subtitles changed while translating")
+    write_text_atomic(out, text)
+    write_json(flags_path, flags)
+    metrics = {"stage": "translate", "duration_sec": time.monotonic() - started, "chunks": len(chunks),
+               "cached_chunks": sum(r["status"] == "cached" for r in manifest["chunks"]), "updated_at": now_utc()}
+    manifest.update(output_sha256=file_digest(out), status="complete", profile=metrics)
+    write_json(manifest_path, manifest)
+    if args.profile:
+        write_json(Path(args.profile), metrics)
+    print(out)
     return 0
 
 

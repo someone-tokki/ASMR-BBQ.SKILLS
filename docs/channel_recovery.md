@@ -84,7 +84,7 @@ python scripts/prepare_channel_recovery.py \
 继续使用当前项目解析出的 ASR backend/model。若本地平台支持 `/audio/transcriptions`：
 
 ```bash
-python scripts/transcribe_openai_audio.py \
+python scripts/transcribe_openai_audio.py --project-root "$PROJECT_ROOT" \
   "$PROJECT_ROOT/channel_recovery/$TRACK_STEM/clips" \
   --out-dir "$PROJECT_ROOT/channel_recovery/$TRACK_STEM/asr" \
   --base-url "$ASR_BASE_URL" \
@@ -95,7 +95,7 @@ python scripts/transcribe_openai_audio.py \
 若走 Python Whisper：
 
 ```bash
-python scripts/transcribe_whisper.py \
+python scripts/transcribe_whisper.py --project-root "$PROJECT_ROOT" \
   "$PROJECT_ROOT/channel_recovery/$TRACK_STEM/clips" \
   --out-dir "$PROJECT_ROOT/channel_recovery/$TRACK_STEM/asr" \
   --model "$ASR_MODEL" \

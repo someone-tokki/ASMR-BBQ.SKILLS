@@ -67,13 +67,6 @@ def report_line(label: str, path: Path | None, count: int | None = None) -> str:
     return f"  - {label}: `{path.as_posix()}` ({status})"
 
 
-def work_heading_exists(work_record: Path, work_id: str) -> bool:
-    if not work_record.exists():
-        return False
-    text = work_record.read_text(encoding="utf-8")
-    return f"## {work_id}" in text
-
-
 def build_work_record_entry(config: dict[str, Any], *, today: str) -> str:
     work_id = str(config.get("work_id") or "UNKNOWN")
     project_type = str(config.get("project_type") or "unknown")
@@ -129,13 +122,14 @@ def build_work_record_entry(config: dict[str, Any], *, today: str) -> str:
     return "\n".join(lines)
 
 
-def append_block(path: Path, heading: str, body: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def append_block(path: Path, heading: str, body: str) -> bool:
+    from workflow_io import write_text_atomic
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    if heading in existing:
-        return
-    separator = "" if not existing else ("" if existing.endswith("\n\n") else "\n")
-    path.write_text(existing + separator + body.rstrip() + "\n", encoding="utf-8")
+    if heading in existing.splitlines():
+        return False
+    separator = "" if not existing or existing.endswith("\n\n") else "\n"
+    write_text_atomic(path, existing + separator + body.rstrip() + "\n")
+    return True
 
 
 def append_user_reference(path: Path, title: str, entry: str) -> None:
@@ -159,6 +153,8 @@ def main() -> int:
     parser.add_argument("--user-learning-dir", default="", help="Override user learning directory.")
     args = parser.parse_args()
 
+    if Path(args.project_root).name == "project_config.json":
+        args.project_root = str(Path(args.project_root).parent)
     config = read_config(Path(args.project_root))
     work_id = str(config.get("work_id") or Path(args.project_root).name)
     learning_paths = None
@@ -207,8 +203,8 @@ def main() -> int:
         print(draft, end="")
 
     if args.append_work_record:
-        append_block(work_record, f"## {work_id}", entry)
-        print(f"work_record_appended={str(True).lower()}")
+        added = append_block(work_record, f"## {work_id}", entry)
+        print(f"work_record_appended={str(added).lower()}")
 
     if args.promote_confirmed:
         print("warning=promote_confirmed_deprecated_use_manage_shared_corpus_review", flush=True)

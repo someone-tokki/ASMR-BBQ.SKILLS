@@ -10,7 +10,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-from subtitle_io import parse_srt_text
+from resolve_learning_paths import default_user_learning_dir
+from subtitle_io import read_subtitles
 
 
 @dataclass(frozen=True)
@@ -35,30 +36,6 @@ class Finding:
 DEFAULT_RULES_PATH = Path(__file__).resolve().parents[1] / "data" / "subtitle_risk_patterns.json"
 
 
-FALLBACK_RISK_PATTERNS: tuple[RiskPattern, ...] = (
-    RiskPattern("asr_thanks", r"感谢(?:您的)?观看|谢谢观看", "May be ASR hallucination over long sounds or ending noise.", "Check audio/source; if it is only sound, replace with a short sound cue."),
-    RiskPattern("asr_subscribe", r"订阅|频道|点赞|字幕组", "Often ASR/video-platform hallucination in ASMR audio.", "Check source context before keeping as dialogue."),
-    RiskPattern("model_artifact", r"语言模型|JSON|undefined|null|Markdown", "Likely model or formatting artifact.", "Remove or retranslate from the original subtitle."),
-    RiskPattern("vagus", r"冥想神经", "Likely mistranslation of 迷走神経.", "Check whether it should be 迷走神经."),
-    RiskPattern("seieki_justice", r"正义", "Adult ASMR context may have confused 精液 with 正義.", "Check source; often should be 精液."),
-    RiskPattern("shasei_writing", r"写生|写真|书生|照片|姿势", "May be ASR/translation drift from 射精 in adult ASMR.", "Check neighboring subtitles and climax/countdown context."),
-    RiskPattern("m_otoko", r"魔女", "May be misread from M男 depending on context.", "Check character/roleplay context."),
-    RiskPattern("tekoki", r"手呼吸", "Likely mistranslation of 手コキ or hand stimulation.", "Check source; often should be 手冲 or 用手帮你弄."),
-    RiskPattern("shiko_urine", r"尿尿|嘘嘘", "May be mistaken from シコ/しっこ in adult ASMR.", "Check source; often should be 撸/撸撸 in hand-stimulation context."),
-    RiskPattern("sourou", r"僧侣|僧侶|骚动|騒動|Souro|灵魂|步态|神父", "May be 早漏（そうろう） in early-ejaculation themed works.", "Check title and recurring theme; normalize if the work is about 早漏."),
-    RiskPattern("onanie_owner", r"主人|服侍主人|オーナー", "May be オナニー misrecognized as owner/master wording.", "Check whether the source is 自慰/手淫 rather than master-servant dialogue."),
-    RiskPattern("fellatio_overuse", r"口交", "Can be wrong when source is オナニー/ホナニー/オナサポ rather than フェラ.", "Confirm sex act from source before keeping 口交."),
-    RiskPattern("onasuport", r"自慰辅助", "Term is acceptable but can sound stiff in dialogue.", "Check whether 陪你自慰 or 帮你弄 is more natural in context."),
-    RiskPattern("doutei", r"道谢室|草子", "May be corrupted from 童貞喪失.", "Check source; often should be 童贞丧失 or 破处."),
-    RiskPattern("police", r"警察", "May be unrelated near-sound ASR error.", "Check source before keeping."),
-    RiskPattern("shi_houdai", r"大开杀戒", "May be mistranslation of し放題.", "Check whether 想怎么做都可以 is intended."),
-    RiskPattern("nama_ecchi", r"生涩", "May be 生エッチ in adult ASMR.", "Check whether 无套做爱 is intended."),
-    RiskPattern("miminame_raw", r"耳舐め", "Japanese term left in Chinese output.", "Use 舔耳, 舔耳朵, or [舔耳声]."),
-    RiskPattern("love_hotel", r"Love Hotel|爱情旅馆", "Less natural localization for ラブホテル.", "Use 情人旅馆 if context fits."),
-    RiskPattern("cos_layer", r"图层|官方解说员", "Likely mistranslation of レイヤー.", "Use coser/官方 coser as appropriate."),
-    RiskPattern("asmr_script_artifact", r"我的Cosplay", "May be model literalization or odd phrasing.", "Check source and make the cosplay reference natural."),
-)
-
 SUPPORTED_SUFFIXES = {".srt", ".vtt", ".txt", ".md"}
 
 
@@ -69,7 +46,7 @@ def rel(path: Path) -> str:
 def risk_pattern_from_item(item: object, index: int) -> RiskPattern:
     if not isinstance(item, dict):
         raise ValueError(f"patterns[{index}] must be an object")
-    missing = [key for key in ("name", "pattern", "problem", "suggestion") if not str(item.get(key, "")).strip()]
+    missing = [key for key in ("name", "pattern", "problem", "suggestion") if not isinstance(item.get(key), str) or not item[key].strip()]
     if missing:
         raise ValueError(f"patterns[{index}] missing required field(s): {', '.join(missing)}")
     return RiskPattern(
@@ -82,13 +59,15 @@ def risk_pattern_from_item(item: object, index: int) -> RiskPattern:
 
 def load_patterns_from_file(path: Path) -> tuple[RiskPattern, ...]:
     data: Any = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(data, list):
+        data = {"version": 1, "patterns": data}
     if not isinstance(data, dict):
         raise ValueError("Risk rules file must be a JSON object")
     if data.get("version") != 1:
         raise ValueError("Risk rules file must have version=1")
     raw_patterns = data.get("patterns")
-    if not isinstance(raw_patterns, list) or not raw_patterns:
-        raise ValueError("Risk rules file must contain a non-empty patterns array")
+    if not isinstance(raw_patterns, list):
+        raise ValueError("Risk rules file must contain a patterns array")
     patterns = tuple(risk_pattern_from_item(item, index) for index, item in enumerate(raw_patterns))
     names = [pattern.name for pattern in patterns]
     duplicates = sorted({name for name in names if names.count(name) > 1})
@@ -98,12 +77,13 @@ def load_patterns_from_file(path: Path) -> tuple[RiskPattern, ...]:
 
 
 def load_risk_patterns(path: Path, *, explicit: bool) -> tuple[RiskPattern, ...]:
-    if path.exists():
-        return load_patterns_from_file(path)
-    if explicit:
-        raise FileNotFoundError(f"Risk rules file not found: {path}")
-    print(f"WARN risk rules file not found; using built-in fallback: {path}", file=sys.stderr)
-    return FALLBACK_RISK_PATTERNS
+    patterns = load_patterns_from_file(path)
+    local = default_user_learning_dir() / "data" / "subtitle_risk_patterns.local.json"
+    if not explicit and local.exists():
+        patterns += load_patterns_from_file(local)
+    if len({rule.name for rule in patterns}) != len(patterns):
+        raise ValueError("Risk rule names must be unique across built-in and local files")
+    return patterns
 
 
 def compile_patterns(patterns: Iterable[RiskPattern]) -> list[tuple[RiskPattern, re.Pattern[str]]]:
@@ -117,6 +97,8 @@ def compile_patterns(patterns: Iterable[RiskPattern]) -> list[tuple[RiskPattern,
 
 
 def include_path(path: Path, include: list[str], exclude: list[str]) -> bool:
+    if path.name.startswith("._"):
+        return False
     text = path.as_posix()
     if path.suffix.lower() not in SUPPORTED_SUFFIXES:
         return False
@@ -159,36 +141,12 @@ def scan_text(path: Path, text: str, patterns: list[tuple[RiskPattern, re.Patter
 
 def scan_srt(path: Path, patterns: list[tuple[RiskPattern, re.Pattern[str]]]) -> list[Finding]:
     try:
-        subtitles = parse_srt_text(path.read_text(encoding="utf-8"))
+        subtitles = read_subtitles(path)
     except Exception:
         return scan_lines(path, patterns)
     findings: list[Finding] = []
     for subtitle in subtitles:
         findings.extend(scan_text(path, subtitle.content, patterns, subtitle_index=subtitle.index))
-    return findings
-
-
-def scan_vtt(path: Path, patterns: list[tuple[RiskPattern, re.Pattern[str]]]) -> list[Finding]:
-    findings: list[Finding] = []
-    block_lines: list[str] = []
-    block_start_line = 1
-    cue_index = 0
-    lines = path.read_text(encoding="utf-8").splitlines()
-    for line_number, line in enumerate(lines + [""], start=1):
-        if line.strip():
-            if not block_lines:
-                block_start_line = line_number
-            block_lines.append(line)
-            continue
-        if block_lines:
-            cue_text = "\n".join(block_lines)
-            if "-->" in cue_text:
-                cue_index += 1
-                text_lines = [item for item in block_lines if "-->" not in item and item.strip() != "WEBVTT"]
-                findings.extend(scan_text(path, "\n".join(text_lines), patterns, line=block_start_line, subtitle_index=cue_index))
-            else:
-                findings.extend(scan_text(path, cue_text, patterns, line=block_start_line))
-            block_lines = []
     return findings
 
 
@@ -204,7 +162,7 @@ def scan_file(path: Path, patterns: list[tuple[RiskPattern, re.Pattern[str]]]) -
     if suffix == ".srt":
         return scan_srt(path, patterns)
     if suffix == ".vtt":
-        return scan_vtt(path, patterns)
+        return scan_srt(path, patterns)
     return scan_lines(path, patterns)
 
 

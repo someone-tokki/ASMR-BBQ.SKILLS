@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from resolve_learning_paths import build_report as build_learning_paths_report, default_user_learning_dir
 from update_learning_library import read_config
+from workflow_io import digest, now_utc, write_json, write_text_atomic
 
 
 CHOICES = {"agent-assisted", "user-review", "skip"}
@@ -19,10 +19,6 @@ MARKDOWN_TARGETS = {
     "risk_notes": "references/risk-notes.md",
     "pending": "references/pending.md",
 }
-
-
-def now_utc() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
 def load_learning_paths(project_root: Path, path: str, *, create: bool) -> dict[str, Any]:
@@ -37,11 +33,6 @@ def ensure_file(path: Path, title: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
         path.write_text(f"# {title}\n\n", encoding="utf-8")
-
-
-def write_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def read_json_if_exists(path: Path, default: Any) -> Any:
@@ -168,7 +159,7 @@ def append_queue_json(index_json_path: Path, summary: dict[str, str], packet_md:
     if not isinstance(entries, list):
         entries = []
     for entry in entries:
-        if isinstance(entry, dict) and entry.get("packet_json") == packet_json.as_posix():
+        if isinstance(entry, dict) and entry.get("packet_json") and Path(entry["packet_json"]).resolve() == packet_json.resolve():
             return
     entries.append(
         {
@@ -198,7 +189,7 @@ def queue_report(index_json_path: Path) -> dict[str, Any]:
     pending_entries = [
         entry
         for entry in normalized
-        if str(entry.get("status") or "") in {"pending", "pending_review"}
+        if str(entry.get("status") or "pending") in {"pending", "pending_review"}
     ]
     return {
         "created_at": now_utc(),
@@ -232,10 +223,10 @@ def append_markdown_once(path: Path, title: str, entry: str, marker: str) -> boo
         return False
     ensure_file(path, title)
     existing = path.read_text(encoding="utf-8")
-    if marker in existing:
+    if f"<!-- shared-corpus:{marker} -->" in existing:
         return False
     block = f"\n<!-- shared-corpus:{marker} -->\n{entry.rstrip()}\n"
-    path.write_text(existing.rstrip() + "\n" + block, encoding="utf-8")
+    write_text_atomic(path, existing.rstrip() + "\n" + block)
     return True
 
 
@@ -243,14 +234,16 @@ def append_risk_pattern_once(path: Path, candidate: dict[str, Any]) -> bool:
     item = candidate.get("proposed_json")
     if not isinstance(item, dict):
         return False
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = read_json_if_exists(path, [])
-    if not isinstance(data, list):
-        data = []
-    item_id = str(item.get("name") or candidate.get("id") or "")
-    if any(isinstance(existing, dict) and str(existing.get("name") or "") == item_id for existing in data):
+    from scan_subtitle_risks import DEFAULT_RULES_PATH, compile_patterns, load_patterns_from_file, risk_pattern_from_item
+    rule = risk_pattern_from_item(item, 0)
+    previous = load_patterns_from_file(path) if path.exists() else ()
+    compile_patterns((*previous, rule))
+    if rule.name in {p.name for p in previous + load_patterns_from_file(DEFAULT_RULES_PATH)}:
         return False
-    data.append(item)
+    data = read_json_if_exists(path, [])
+    if isinstance(data, list):
+        data = {"version": 1, "patterns": data}
+    data["patterns"].append(item)
     write_json(path, data)
     return True
 
@@ -261,7 +254,7 @@ def update_queue_status(index_json_path: Path, packet_json: Path, status: str) -
         return
     changed = False
     for entry in entries:
-        if isinstance(entry, dict) and entry.get("packet_json") == packet_json.as_posix():
+        if isinstance(entry, dict) and entry.get("packet_json") and Path(entry["packet_json"]).resolve() == packet_json.resolve():
             entry["status"] = status
             entry["updated_at"] = now_utc()
             changed = True
@@ -271,7 +264,7 @@ def update_queue_status(index_json_path: Path, packet_json: Path, status: str) -
 
 def apply_approved(packet_json: Path, *, user_learning_dir: Path | None = None) -> dict[str, Any]:
     packet = read_json_if_exists(packet_json, {})
-    if not isinstance(packet, dict):
+    if not isinstance(packet, dict) or not isinstance(packet.get("candidates"), list):
         raise SystemExit(f"Invalid packet JSON: {packet_json}")
     user_dir = user_learning_dir or default_user_learning_dir()
     target_paths = {
@@ -290,30 +283,48 @@ def apply_approved(packet_json: Path, *, user_learning_dir: Path | None = None) 
         "risk_notes": "User ASMR Risk Notes",
         "pending": "User ASMR Pending Notes",
     }
-    applied: list[dict[str, str]] = []
+    applied = list(packet.get("applied", []))
+    seen = {x["id"] for x in applied}
+    work = packet.get("work", {}).get("work_id")
+    if not work or work == "UNKNOWN":
+        work = digest(str(packet_json.resolve()))[:16]
+    ids = [str(c.get("id", "")) for c in packet["candidates"] if isinstance(c, dict)]
+    if len(ids) != len(packet["candidates"]) or len(set(ids)) != len(ids) or "" in ids:
+        raise ValueError("Missing or duplicate candidate IDs")
+    pending = False
     skipped: list[dict[str, str]] = []
     for candidate in packet.get("candidates", []):
-        if not isinstance(candidate, dict) or candidate.get("decision") != "approve":
+        candidate_id = str(candidate["id"])
+        if candidate_id in seen:
             continue
-        candidate_id = str(candidate.get("id") or "unnamed")
+        if candidate.get("decision") != "approve":
+            pending |= candidate.get("decision") not in {"reject", "skip"}
+            continue
         target = str(candidate.get("target") or "").strip()
+        if target != "pending" and candidate.get("evidence_level") != "confirmed":
+            skipped.append({"id": candidate_id, "reason": "confirmed evidence required"})
+            continue
         path = target_paths.get(target)
         if not path:
             skipped.append({"id": candidate_id, "reason": f"unknown target {target}"})
             continue
         if target in {"risk-patterns", "risk_patterns"}:
-            changed = append_risk_pattern_once(path, candidate)
+            try:
+                changed = append_risk_pattern_once(path, candidate)
+            except ValueError as exc:
+                skipped.append({"id": candidate_id, "reason": str(exc)})
+                continue
         else:
-            changed = append_markdown_once(path, titles.get(target, target), str(candidate.get("proposed_entry") or ""), candidate_id)
+            changed = append_markdown_once(path, titles.get(target, target), str(candidate.get("proposed_entry") or ""), f"{work}:{candidate_id}")
         if changed:
             applied.append({"id": candidate_id, "target": target, "path": path.as_posix()})
         else:
             skipped.append({"id": candidate_id, "reason": "empty, duplicate, or unsupported payload"})
     packet["applied"] = applied
-    packet["status"] = "applied" if applied else "reviewed_no_changes"
+    packet["status"] = "pending_review" if pending or skipped else ("applied" if applied else "reviewed_no_changes")
     packet["updated_at"] = now_utc()
     write_json(packet_json, packet)
-    _, queue_json = default_queue_paths()
+    queue_json = user_dir / "review_queue/index.json"
     update_queue_status(queue_json, packet_json, packet["status"])
     return {"packet_json": packet_json.as_posix(), "applied": applied, "skipped": skipped, "status": packet["status"]}
 
@@ -332,7 +343,7 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.list_queue:
-        _, queue_json = default_queue_paths()
+        queue_json = Path(args.user_learning_dir).expanduser() / "review_queue/index.json" if args.user_learning_dir else default_queue_paths()[1]
         report = print_queue(queue_json)
         if args.json_out:
             out = Path(args.json_out).expanduser()
@@ -352,7 +363,11 @@ def main() -> int:
         raise SystemExit("project_root and --choice are required unless using --list-queue or --apply-approved")
 
     project_root = Path(args.project_root).expanduser()
-    learning_paths = load_learning_paths(project_root, args.learning_paths, create=args.choice != "skip")
+    if args.user_learning_dir:
+        learning_paths = build_learning_paths_report(project_root, user_learning_dir=Path(args.user_learning_dir).expanduser(),
+                                                     create=args.choice != "skip")
+    else:
+        learning_paths = load_learning_paths(project_root, args.learning_paths, create=args.choice != "skip")
     work_paths = learning_paths.get("work_paths", {}) if isinstance(learning_paths.get("work_paths"), dict) else {}
     user_paths = learning_paths.get("user_paths", {}) if isinstance(learning_paths.get("user_paths"), dict) else {}
 

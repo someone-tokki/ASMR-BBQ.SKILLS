@@ -4,25 +4,14 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import subprocess
+import shutil
 import unicodedata
-import wave
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from media_inputs import audio_duration, collect_audio, duration_error
 
-AUDIO_EXTENSIONS = {
-    ".wav",
-    ".wave",
-    ".flac",
-    ".mp3",
-    ".m4a",
-    ".aac",
-    ".ogg",
-    ".opus",
-    ".wma",
-}
 
 NO_SE_PATTERNS = [
     r"無\s*se",
@@ -54,7 +43,7 @@ TRIAL_OR_LOW_CONFIDENCE_PATTERNS = [
     r"试听",
     r"sample",
     r"demo",
-    r"preview",
+    r"preview", r"trial", r"promo",
 ]
 
 EXTENSION_PRIORITY = {
@@ -143,32 +132,6 @@ def path_warnings(path_text: str, size_bytes: int) -> list[str]:
     return warnings
 
 
-def audio_duration(path: Path) -> float | None:
-    """Return container duration without loading the entire audio stream."""
-    try:
-        result = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nk=1:nw=1", path.as_posix()],
-            capture_output=True,
-            check=True,
-            text=True,
-        )
-        return float(result.stdout.strip())
-    except (FileNotFoundError, ValueError, subprocess.CalledProcessError):
-        if path.suffix.lower() != ".wav":
-            return None
-        try:
-            with wave.open(path.as_posix(), "rb") as handle:
-                return handle.getnframes() / float(handle.getframerate())
-        except (OSError, EOFError, wave.Error):
-            return None
-
-
-def duration_error(left: float | None, right: float | None) -> float | None:
-    if left is None or right is None or max(left, right) <= 0:
-        return None
-    return abs(left - right) / max(left, right)
-
-
 def choose_preferred_no_se(candidates: list[AudioFile]) -> AudioFile:
     return sorted(
         candidates,
@@ -181,11 +144,9 @@ def choose_preferred_no_se(candidates: list[AudioFile]) -> AudioFile:
 
 
 def iter_audio_files(root: Path) -> list[Path]:
-    if root.is_file():
-        return [root] if not root.name.startswith("._") and root.suffix.lower() in AUDIO_EXTENSIONS else []
     if not root.exists():
         raise FileNotFoundError(root)
-    return sorted(path for path in root.rglob("*") if path.is_file() and not path.name.startswith("._") and path.suffix.lower() in AUDIO_EXTENSIONS)
+    return collect_audio(root, recursive=True)
 
 
 def rel(path: Path, base: Path) -> str:
@@ -202,7 +163,7 @@ def build_report(paths: list[Path], *, user_selected: Path | None = None, durati
 
     for root in roots:
         for audio_path in iter_audio_files(root):
-            category, reason = classify(audio_path)
+            category, reason = classify(Path(rel(audio_path, common_base)))
             files.append(
                 AudioFile(
                     path=rel(audio_path, common_base),
@@ -239,7 +200,10 @@ def build_report(paths: list[Path], *, user_selected: Path | None = None, durati
         no_se_items = [item for item in items if item.category == "no_se"]
         regular_items = [item for item in items if item.category != "no_se"]
         if no_se_items:
-            preferred = choose_preferred_no_se(no_se_items)
+            aligned = [x for x in no_se_items if any(
+                (delta := duration_error(x.duration_seconds, y.duration_seconds)) is not None
+                and delta <= duration_tolerance for y in regular_items)]
+            preferred = choose_preferred_no_se(aligned or no_se_items)
             warnings = path_warnings(preferred.path, preferred.size_bytes)
             duration_matched_regular = [
                 item for item in regular_items
@@ -322,6 +286,9 @@ def build_report(paths: list[Path], *, user_selected: Path | None = None, durati
 
     return {
         "decision": decision,
+        "source_root": str(common_base),
+        "ffprobe_available": bool(shutil.which("ffprobe")),
+        "user_selected": rel(user_selected, common_base) if user_selected else "",
         "duration_tolerance": duration_tolerance,
         "audio_count": len(files),
         "counts": dict(counts),

@@ -5,11 +5,10 @@ import argparse
 import json
 import re
 from dataclasses import asdict, dataclass
-from datetime import timedelta
 from pathlib import Path
 from typing import Iterable
 
-from subtitle_io import Subtitle, parse_srt_text
+from subtitle_io import read_subtitles, Subtitle
 
 
 @dataclass
@@ -39,67 +38,21 @@ def duration_seconds(subtitle: Subtitle) -> float:
     return max(0.001, (subtitle.end - subtitle.start).total_seconds())
 
 
-def parse_srt_file(path: Path) -> tuple[list[Subtitle], list[WarningItem]]:
-    try:
-        return parse_srt_text(path.read_text(encoding="utf-8")), []
-    except Exception as exc:
-        return [], [WarningItem(rel(path), "parse_error", f"Could not parse SRT: {exc}")]
-
-
-def vtt_timestamp_seconds(value: str) -> float:
-    value = value.strip().replace(",", ".")
-    parts = value.split(":")
-    if len(parts) == 2:
-        hours = 0
-        minutes, seconds = parts
-    elif len(parts) == 3:
-        hours, minutes, seconds = parts
-    else:
-        raise ValueError(f"Invalid VTT timestamp: {value}")
-    return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
-
-
-def parse_vtt_file(path: Path) -> tuple[list[Subtitle], list[WarningItem]]:
-    warnings: list[WarningItem] = []
-    subtitles: list[Subtitle] = []
-    lines = path.read_text(encoding="utf-8").splitlines()
-    block: list[str] = []
-    cue_index = 0
-    for line in lines + [""]:
-        if line.strip():
-            block.append(line)
-            continue
-        if not block:
-            continue
-        timing = next((item for item in block if "-->" in item), None)
-        if timing:
-            try:
-                start_text, end_text = [part.strip().split()[0] for part in timing.split("-->", 1)]
-                start = timedelta(seconds=vtt_timestamp_seconds(start_text))
-                end = timedelta(seconds=vtt_timestamp_seconds(end_text))
-                text = "\n".join(item for item in block if item != timing and item.strip() != "WEBVTT")
-                cue_index += 1
-                subtitles.append(Subtitle(index=cue_index, start=start, end=end, content=text))
-            except Exception as exc:
-                warnings.append(WarningItem(rel(path), "parse_error", f"Could not parse VTT cue: {exc}"))
-        block = []
-    return subtitles, warnings
-
-
 def iter_subtitle_files(paths: Iterable[Path]) -> list[Path]:
     files: list[Path] = []
     for path in paths:
         if path.is_dir():
-            files.extend(child for child in sorted(path.rglob("*")) if child.suffix.lower() in SUPPORTED_SUFFIXES)
+            files.extend(child for child in sorted(path.rglob("*")) if child.is_file() and not child.name.startswith("._") and child.suffix.lower() in SUPPORTED_SUFFIXES)
         elif path.suffix.lower() in SUPPORTED_SUFFIXES:
             files.append(path)
     return sorted(dict.fromkeys(files))
 
 
 def load_subtitles(path: Path) -> tuple[list[Subtitle], list[WarningItem]]:
-    if path.suffix.lower() == ".vtt":
-        return parse_vtt_file(path)
-    return parse_srt_file(path)
+    try:
+        return read_subtitles(path), []
+    except (OSError, ValueError, IndexError) as exc:
+        return [], [WarningItem(rel(path), "parse_error", str(exc))]
 
 
 def check_subtitle(

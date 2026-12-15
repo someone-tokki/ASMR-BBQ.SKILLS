@@ -9,7 +9,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from subtitle_io import Subtitle, compose_srt_text, parse_srt_text
+from subtitle_io import checked_srt, compose_srt_text, format_srt_timestamp, Subtitle
+from validate_qc_closure import normalize_decision, text
+from workflow_io import digest, file_digest, read_json, write_text_atomic
 
 
 @dataclass
@@ -26,41 +28,13 @@ class ApplyResult:
     message: str = ""
 
 
-def read_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def normalize_decision(value: object) -> str:
-    decision = str(value or "").strip().lower()
-    if decision in {"accept", "accepted", "apply", "yes", "y"}:
-        return "accept"
-    if decision in {"reject", "rejected", "no", "n"}:
-        return "reject"
-    if decision in {"defer", "deferred", "pending", ""}:
-        return "defer"
-    return decision
-
-
-def text(value: object) -> str:
-    return str(value or "").strip()
-
-
 def replacement_text(item: dict[str, Any]) -> str:
     return text(item.get("replacement")) or text(item.get("corrected_zh")) or text(item.get("suggest"))
 
 
 def zh_path_for(item: dict[str, Any], zh_dir: Path) -> Path:
-    explicit = item.get("zh_path")
-    if explicit:
-        return Path(str(explicit))
-    file_name = text(item.get("file"))
-    if file_name.endswith(".ja.asr.srt"):
-        file_name = file_name.replace(".ja.asr.srt", ".zh.srt")
+    file_name = item["file"].removesuffix(".ja.asr.srt") + ".zh.srt"
     return zh_dir / file_name
-
-
-def load_subtitles(path: Path) -> list[Subtitle]:
-    return parse_srt_text(path.read_text(encoding="utf-8"))
 
 
 def subtitle_map(subtitles: list[Subtitle]) -> dict[int, Subtitle]:
@@ -76,8 +50,8 @@ def load_closure_allowances(path: Path) -> dict[str, dict[str, Any]]:
         raise ValueError("Closure report has no items array.")
     allowances: dict[str, dict[str, Any]] = {}
     for item in raw_items:
-        if not isinstance(item, dict):
-            continue
+        if not isinstance(item, dict) or not item.get("review_sha256"):
+            raise ValueError("Regenerate closure for this review")
         issue_id = text(item.get("issue_id"))
         if issue_id:
             allowances[issue_id] = item
@@ -88,7 +62,7 @@ def result_for(item: dict[str, Any], *, status: str, message: str = "", before: 
     return ApplyResult(
         issue_id=text(item.get("issue_id")),
         file=text(item.get("file")),
-        index=int(item.get("index", item.get("i", 0)) or 0),
+        index=item.get("index") if type(item.get("index")) is int else 0,
         decision=normalize_decision(item.get("decision")),
         status=status,
         evidence_level=text(item.get("evidence_level")),
@@ -124,17 +98,29 @@ def apply_items(
     allow_stale: bool,
     backup_dir: Path | None,
 ) -> tuple[list[ApplyResult], int]:
-    accepted = [item for item in items if normalize_decision(item.get("decision")) == "accept"]
-    by_path: dict[Path, list[dict[str, Any]]] = {}
-    results: list[ApplyResult] = []
+    by_path = {}
+    results = []
+    pending = {}
     failure_count = 0
-    for item in accepted:
-        error = closure_allows(item, closure_allowances.get(text(item.get("issue_id"))))
-        if error:
-            results.append(result_for(item, status="error", message=error))
+    ids = [text(item.get("issue_id")) for item in items]
+    if len(ids) != len(set(ids)) or set(ids) != set(closure_allowances):
+        return [result_for(item, status="error", message="Incomplete or duplicate decisions") for item in items], 1
+    for item, issue_id in zip(items, ids):
+        allowance = closure_allowances[issue_id]
+        if allowance.get("review_sha256") != digest(item) or item.get("zh_path"):
+            results.append(result_for(item, status="error", message="Review or replacement does not match closure validation."))
             failure_count += 1
             continue
-        by_path.setdefault(zh_path_for(item, zh_dir), []).append(item)
+        if allowance.get("effective_decision") in {"defer", "reject"}:
+            results.append(result_for(item, status="skipped"))
+            continue
+        error = closure_allows(item, allowance)
+        target = zh_path_for(item, zh_dir)
+        if error or target.resolve().parent != zh_dir.resolve() or target.is_symlink():
+            results.append(result_for(item, status="error", message=error or "Invalid target"))
+            failure_count += 1
+            continue
+        by_path.setdefault(target, []).append(item)
 
     for path in sorted(by_path):
         file_items = by_path[path]
@@ -142,7 +128,8 @@ def apply_items(
             results.extend(result_for(item, status="error", message=f"ZH SRT not found: {path}") for item in file_items)
             failure_count += len(file_items)
             continue
-        subtitles = load_subtitles(path)
+        original_hash = file_digest(path)
+        subtitles = checked_srt(path)
         by_index = subtitle_map(subtitles)
         planned: list[tuple[dict[str, Any], Subtitle, str]] = []
         file_errors = 0
@@ -164,12 +151,17 @@ def apply_items(
                 file_errors += 1
                 continue
             expected_current = text(item.get("current_zh"))
-            if expected_current and expected_current != subtitle.content.strip() and not allow_stale:
-                results.append(result_for(item, status="stale", message="Current subtitle differs from review item; rerun review or pass --allow-stale.", before=subtitle.content, after=new_text))
+            if (item.get("start") != format_srt_timestamp(subtitle.start)
+                    or item.get("end") != format_srt_timestamp(subtitle.end)):
+                results.append(result_for(item, status="stale", message="Subtitle timeline changed."))
                 file_errors += 1
                 continue
             if subtitle.content == new_text:
-                results.append(result_for(item, status="already_correct", message="Subtitle already matches the evidence-backed replacement.", before=subtitle.content, after=new_text))
+                results.append(result_for(item, status="already_correct", before=new_text, after=new_text))
+                continue
+            if expected_current != subtitle.content.strip() and not allow_stale:
+                results.append(result_for(item, status="stale", message="Current subtitle differs from review item.", before=subtitle.content, after=new_text))
+                file_errors += 1
                 continue
             planned.append((item, subtitle, new_text))
 
@@ -187,17 +179,27 @@ def apply_items(
             failure_count += len(planned)
             continue
         if apply and planned:
-            if backup_dir:
-                backup_dir.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(path, backup_dir / path.name)
-            path.write_text(compose_srt_text(subtitles), encoding="utf-8")
+            pending[path] = (original_hash, compose_srt_text(subtitles))
         for item, subtitle, new_text in planned:
             results.append(result_for(item, status="applied" if apply else "would_apply", before=before_by_index[subtitle.index], after=new_text))
 
-    for item in items:
-        decision = normalize_decision(item.get("decision"))
-        if decision in {"reject", "defer"}:
-            results.append(result_for(item, status="skipped"))
+    if failure_count:
+        for result in results:
+            if result.status in {"applied", "would_apply"}:
+                result.status = "not_applied"
+    elif pending:
+        directory = backup_dir or zh_dir / ".qc_backups"
+        directory.mkdir(parents=True, exist_ok=True)
+        for path, (checksum, _) in pending.items():
+            if file_digest(path) != checksum:
+                raise ValueError("Subtitle changed before apply")
+            backup = directory / path.name
+            if backup.exists():
+                backup = directory / f"{path.name}.{checksum[:12]}.bak"
+            if not backup.exists():
+                shutil.copy2(path, backup)
+        for path, (_, content) in pending.items():
+            write_text_atomic(path, content)
     return results, failure_count
 
 
@@ -222,9 +224,9 @@ def main() -> int:
     args = parser.parse_args()
 
     raw = read_json(Path(args.review_items))
-    if not isinstance(raw, list):
+    if not isinstance(raw, list) or not all(isinstance(row, dict) for row in raw):
         raise SystemExit("review_items must be a JSON array.")
-    items = [item for item in raw if isinstance(item, dict)]
+    items = raw
     try:
         closure_allowances = load_closure_allowances(Path(args.closure_report))
     except ValueError as exc:

@@ -1,143 +1,163 @@
+"""One authorization, cache and publication path for all ASR backends."""
 from __future__ import annotations
 
-import json
-from datetime import datetime, timezone
+import math
+from datetime import timedelta
 from pathlib import Path
-from typing import Any
 
-from subtitle_io import parse_srt_text
-
-
-def now_utc() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-
-
-def srt_time(seconds: float) -> str:
-    millis = round(seconds * 1000)
-    hours, rem = divmod(millis, 3_600_000)
-    minutes, rem = divmod(rem, 60_000)
-    secs, millis = divmod(rem, 1000)
-    return f"{hours:02}:{minutes:02}:{secs:02},{millis:03}"
+from media_inputs import collect_audio
+from preflight_gate import add_preflight_args, enforce_preflight
+from subtitle_io import checked_srt, compose_srt_text, Subtitle
+from track_scope import inputs_for
+from workflow_io import digest, file_digest, now_utc, read_json, write_json, write_text_atomic
 
 
-def audio_fingerprint(path: Path) -> dict[str, Any]:
-    stat = path.stat()
-    return {
-        "path": path.as_posix(),
-        "size": stat.st_size,
-        "mtime_ns": stat.st_mtime_ns,
-    }
+DEFAULT_PROMPT = "これは日本語の成人向けASMR音声です。囁き、吐息、間、擬音が多いです。"
 
 
-def output_paths(audio_path: Path, out_dir: Path) -> tuple[Path, Path]:
-    return out_dir / f"{audio_path.stem}.ja.asr.json", out_dir / f"{audio_path.stem}.ja.asr.srt"
+def output_paths(audio_path: Path, out_dir: Path, stem: str = "") -> tuple[Path, Path]:
+    name = stem or audio_path.stem
+    return out_dir / f"{name}.ja.asr.json", out_dir / f"{name}.ja.asr.srt"
 
 
 def srt_is_complete(path: Path) -> bool:
-    if not path.exists() or path.stat().st_size == 0:
+    try:
+        cues = checked_srt(path)
+        return all(a.end <= b.start for a, b in zip(cues, cues[1:]))
+    except (OSError, ValueError, IndexError):
         return False
-    try:
-        return bool(parse_srt_text(path.read_text(encoding="utf-8")))
-    except Exception:
-        return False
 
 
-def load_json_result(path: Path) -> dict[str, Any] | None:
-    if not path.exists() or path.stat().st_size == 0:
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    return data if isinstance(data, dict) else None
+def checked_segments(data: dict) -> list[dict]:
+    rows = data.get("segments") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("ASR requires timed segments. Missing timing or empty response.")
+    result = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("text"), str):
+            raise ValueError("Invalid ASR segment")
+        text = " ".join(row["text"].split())
+        if not text:
+            continue
+        start, end = float(row["start"]), float(row["end"])
+        if not (0 <= start < end and math.isfinite(end) and round(start, 3) < round(end, 3)):
+            raise ValueError("Invalid ASR timestamps")
+        if result and start < result[-1]["start"]:
+            raise ValueError("Unordered ASR timestamps")
+        result.append({**row, "text": text, "start": start, "end": end})
+    if not result:
+        raise ValueError("ASR contained no usable text")
+    return result
 
 
-def write_srt_from_segments(segments: list[dict[str, Any]], output: Path) -> None:
-    output.parent.mkdir(parents=True, exist_ok=True)
-    temp = output.with_suffix(output.suffix + ".tmp")
-    with temp.open("w", encoding="utf-8") as fh:
-        index = 1
-        for segment in segments:
-            text = " ".join(str(segment.get("text", "")).split())
-            if not text:
-                continue
-            start = float(segment.get("start", 0.0))
-            end = max(start + 0.1, float(segment.get("end", start + 1.0)))
-            fh.write(f"{index}\n{srt_time(start)} --> {srt_time(end)}\n{text}\n\n")
-            index += 1
-    temp.replace(output)
+def render_result(data: dict) -> str:
+    return compose_srt_text([Subtitle(i, timedelta(seconds=row["start"]), timedelta(seconds=row["end"]), row["text"])
+                             for i, row in enumerate(checked_segments(data), 1)])
 
 
-def write_srt_from_result(data: dict[str, Any], output: Path) -> bool:
-    segments = data.get("segments")
-    if not isinstance(segments, list) or not segments:
-        text = str(data.get("text", "")).strip()
-        segments = [{"start": 0.0, "end": 1.0, "text": text}] if text else []
-    write_srt_from_segments(segments, output)
-    return srt_is_complete(output)
+def write_srt_from_result(data: dict, output: Path) -> bool:
+    write_text_atomic(output, render_result(data))
+    return True
 
 
-def load_manifest(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {"version": 1, "entries": {}}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return {"version": 1, "entries": {}}
-    if not isinstance(data, dict):
-        return {"version": 1, "entries": {}}
-    data.setdefault("version", 1)
-    data.setdefault("entries", {})
-    if not isinstance(data["entries"], dict):
-        data["entries"] = {}
-    return data
+def add_asr_args(parser, *, batch=False) -> None:
+    add_preflight_args(parser)
+    if batch:
+        parser.add_argument("--audio-dir", dest="input", required=True)
+    else:
+        parser.add_argument("input")
+    parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--model")
+    parser.add_argument("--language", default="ja")
+    parser.add_argument("--glob", default="*.wav")
+    parser.add_argument("--recursive", action="store_true")
+    parser.add_argument("--manifest", default="")
+    parser.add_argument("--segment-sec", type=float, default=0, help="Opt in to resumable FFmpeg windows")
+    parser.add_argument("--overlap-sec", type=float, help="Default is 10 percent, capped at eight seconds")
+    parser.add_argument("--no-resume", dest="resume", action="store_false")
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--overwrite-edited", action="store_true", help="Back up and replace unverified or edited subtitles.")
 
 
-def save_manifest(path: Path, manifest: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    manifest["updated_at"] = now_utc()
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temp.replace(path)
+def authorize_audio(profile: dict, path: Path, out: Path) -> list[str]:
+    root = Path(profile["_preflight_profile_root"])
+    recovery = path.parent.parent / "channel_recovery_manifest.json"
+    if recovery.is_file() and path.is_relative_to(root / "channel_recovery"):
+        report = read_json(recovery)
+        if out == Path(report["artifacts"]["asr_out_dir"]).resolve() and out.is_relative_to(root / "channel_recovery"):
+            source = Path(profile["source_root"])
+            for row in report["windows"]:
+                if any(Path(row[key]).resolve() == path and row.get(key + "_sha256") == file_digest(path)
+                       for key in ("left_clip", "right_clip")) and any(
+                       (source / item["source"]).resolve() == Path(report["audio"]).resolve() for item in profile["tracks"]):
+                    return [path.stem]
+        raise SystemExit("Channel recovery clip, source or output is not authorized")
+    return inputs_for(profile, path)
 
 
-def record_manifest(
-    manifest: dict[str, Any],
-    *,
-    audio_path: Path,
-    backend: str,
-    model: str,
-    base_url: str,
-    json_path: Path,
-    srt_path: Path,
-    status: str,
-    message: str = "",
-) -> None:
-    manifest.setdefault("entries", {})[audio_path.as_posix()] = {
-        "audio": audio_fingerprint(audio_path),
-        "backend": backend,
-        "model": model,
-        "base_url": base_url,
-        "json_path": json_path.as_posix(),
-        "srt_path": srt_path.as_posix(),
-        "status": status,
-        "message": message,
-        "updated_at": now_utc(),
-    }
-
-
-def reusable_outputs(audio_path: Path, out_dir: Path) -> tuple[bool, str]:
-    json_path, srt_path = output_paths(audio_path, out_dir)
-    if srt_is_complete(srt_path):
-        return True, "srt_complete"
-    data = load_json_result(json_path)
-    if data and write_srt_from_result(data, srt_path):
-        return True, "rebuilt_srt_from_json"
-    return False, "missing_or_incomplete"
-
-
-def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temp.replace(path)
+def run_transcription(args, backend, transcribe) -> int:
+    profile = enforce_preflight(args, "asr", backend)
+    out = Path(args.out_dir).resolve()
+    manifest_path = Path(args.manifest) if args.manifest else out / "asr_manifest.json"
+    manifest = read_json(manifest_path) if manifest_path.exists() else {"version": 2, "entries": {}}
+    jobs = []
+    names = set()
+    for audio in collect_audio(Path(args.input), args.glob, args.recursive):
+        audio = audio.resolve()
+        stems = authorize_audio(profile, audio, out)
+        if not stems or names.intersection(stems):
+            raise SystemExit(f"Out-of-scope or ambiguous audio input: {audio}")
+        names.update(stems)
+        jobs.append((audio, stems))
+    if not jobs:
+        raise SystemExit("No supported audio files")
+    if args.overlap_sec is None:
+        args.overlap_sec = min(8.0, args.segment_sec / 10)
+    if not args.segment_sec and args.overlap_sec:
+        raise ValueError("An overlap requires --segment-sec")
+    options = {k: getattr(args, k, None) for k in (
+        "model", "base_url", "language", "task", "initial_prompt", "prompt", "word_timestamps",
+        "fp16", "device", "segment_sec", "overlap_sec")}
+    for audio, stems in jobs:
+        audio_hash = file_digest(audio)
+        source_hash = audio_hash
+        if audio.is_relative_to(Path(profile["_preflight_profile_root"]) / "asr_prepared"):
+            source_hash = read_json(audio.parent / "segments.json")["source_sha256"]
+        key = digest([2, audio_hash, source_hash, backend, options])
+        result = None
+        for stem in stems:
+            raw, srt = output_paths(audio, out, stem)
+            previous = manifest["entries"].get(str(srt), {})
+            old_hash = file_digest(srt) if srt.exists() else None
+            intact = bool(old_hash and previous.get("srt_sha256") == old_hash)
+            if srt.exists() and srt.stat().st_size and not intact and not args.overwrite_edited:
+                raise SystemExit(f"Edited or unverified ASR. Use --overwrite-edited to back up and replace: {srt}")
+            if args.resume and not args.force and previous.get("signature") == key:
+                if intact and srt_is_complete(srt):
+                    print(f"SKIP_EXISTING {srt}")
+                    continue
+                if raw.is_file() and previous.get("json_sha256") == file_digest(raw):
+                    result = read_json(raw)
+            if result is None:
+                if args.segment_sec:
+                    from asr_segments import transcribe_windows
+                    result = transcribe_windows(audio, out / "chunks" / stem / key, args, transcribe, checked_segments)
+                else:
+                    result = transcribe(audio)
+            text = render_result(result)
+            if old_hash != (file_digest(srt) if srt.exists() else None):
+                raise SystemExit(f"ASR changed during transcription: {srt}")
+            if srt.exists() and not intact and srt.stat().st_size:
+                from shutil import copy2
+                copy2(srt, srt.with_name(f"{srt.name}.{file_digest(srt)[:12]}.bak"))
+            write_json(raw, result)
+            write_text_atomic(srt, text)
+            manifest["entries"][str(srt)] = {
+                "audio": {"path": str(audio), "sha256": audio_hash}, "signature": key, "backend": backend,
+                "source_sha256": source_hash, "model": args.model, "base_url": getattr(args, "base_url", ""), "status": "success",
+                "json_path": str(raw), "srt_path": str(srt), "json_sha256": file_digest(raw),
+                "srt_sha256": file_digest(srt), "updated_at": now_utc(),
+            }
+            write_json(manifest_path, manifest)
+            print(f"WROTE {srt}")
+    return 0

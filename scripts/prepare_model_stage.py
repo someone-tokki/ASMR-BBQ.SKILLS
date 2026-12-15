@@ -3,16 +3,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from manage_model_profile import config_path, load_profile, merge_project_config, merge_run_profile, resolve_stage, run_profile_path
+from manage_model_profile import load_effective_profile, resolve_stage
+from workflow_io import api_key, now_utc, write_json
 
 
 CHAT_STAGES = {"translate", "qc"}
@@ -29,19 +30,6 @@ class Check:
     def __post_init__(self) -> None:
         if self.status not in STATUSES:
             raise ValueError(f"Invalid status: {self.status}")
-
-
-def now_utc() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-
-
-def read_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def endpoint(base_url: str, suffix: str) -> str:
@@ -68,7 +56,10 @@ def request_json(
         raw = response.read().decode("utf-8", errors="replace")
     if not raw.strip():
         return {}
-    return json.loads(raw)
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("Expected JSON object")
+    return data
 
 
 def http_error_detail(exc: urllib.error.HTTPError) -> str:
@@ -79,19 +70,6 @@ def http_error_detail(exc: urllib.error.HTTPError) -> str:
     if len(body) > 1000:
         body = body[:1000] + "...[truncated]"
     return body
-
-
-def load_effective_profile(project_root: Path, from_config: bool, from_run_profile: bool) -> dict[str, Any]:
-    profile = load_profile(project_root)
-    cfg_path = config_path(project_root)
-    if from_config and cfg_path.exists():
-        profile = merge_project_config(profile, read_json(cfg_path))
-    rp_path = run_profile_path(project_root)
-    if from_run_profile and rp_path.exists():
-        run_profile = read_json(rp_path)
-        if run_profile.get("confirmed") is True:
-            profile = merge_run_profile(profile, run_profile)
-    return profile
 
 
 def model_ids(data: dict[str, Any]) -> list[str]:
@@ -193,20 +171,9 @@ def behavior_probe_command(
         str(max_reasonable_sec),
         "--allow-fail",
     ]
-    if api_key:
-        command.extend(["--api-key", api_key])
     if json_out:
         command.extend(["--json-out", json_out])
     return command
-
-
-def read_behavior_report(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {}
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
 
 
 def behavior_probe_check(
@@ -226,17 +193,18 @@ def behavior_probe_check(
         max_reasonable_sec=max_reasonable_sec,
         json_out=json_out,
     )
-    completed = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
-    report = read_behavior_report(Path(json_out)) if json_out else {}
-    if not report and completed.stdout.strip():
-        try:
-            report = json.loads(completed.stdout)
-        except Exception:
+    completed = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False,
+                               env={**os.environ, "MODEL_PROBE_API_KEY": api_key})
+    try:
+        report = json.loads(completed.stdout)
+        if not isinstance(report, dict):
             report = {}
+    except ValueError:
+        report = {}
     verdict = str(report.get("verdict") or "probe_failed")
     notes = [str(note) for note in report.get("notes", []) if str(note).strip()]
     details = "\n".join(notes) if notes else completed.stdout.strip()[:1000]
-    if verdict == "ok_for_translation":
+    if verdict == "ok_for_translation" and completed.returncode == 0:
         return Check("behavior_probe", "OK", "Model behavior probe passed for fast JSON-style subtitle work.", details), [], report
     if verdict in {"auth_failed", "model_not_found", "model_load_failed", "backend_http_error"}:
         actions = [
@@ -261,7 +229,7 @@ def behavior_probe_check(
         "Use a non-reasoning instruct/translation model for bulk subtitle translation, or explicitly accept slower reasoning-model throughput.",
         "For oMLX/LM Studio/Ollama, prefer a verified non-reasoning instruct model such as Qwen2.5-Instruct for bulk translation unless the reasoning model passes this probe.",
     ]
-    status = "FAIL" if require_non_thinking else "WARN"
+    status = "FAIL" if require_non_thinking or verdict in {"invalid_json", "probe_failed"} else "WARN"
     return Check("behavior_probe", status, f"Model behavior probe verdict: {verdict}.", details), actions, report
 
 
@@ -310,6 +278,7 @@ def main() -> int:
     root = Path(args.project_root)
     profile = load_effective_profile(root, args.from_config, args.from_run_profile)
     target = resolve_stage(profile, args.stage)
+    args.api_key = api_key(args.stage, args.api_key, profile)
     previous_stage = args.previous_stage or ("translate" if args.stage == "qc" else "")
     previous = resolve_stage(profile, previous_stage) if previous_stage else None
     checks: list[Check] = []
@@ -382,20 +351,23 @@ def main() -> int:
                     detail or "The local service did not provide a readable error body.",
                 )
             )
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             checks.append(Check("models_endpoint", "FAIL", "Could not reach /models.", str(exc)))
             next_actions.append("Start or repair the configured local OpenAI-compatible service, then rerun this stage check.")
 
-        if not args.skip_chat_probe:
+        if not args.skip_chat_probe and not any(c.status == "FAIL" for c in checks):
             chat_url = endpoint(str(target["base_url"]), "/chat/completions")
             try:
-                request_json(
+                response = request_json(
                     chat_url,
                     method="POST",
                     payload=build_chat_probe(str(target["model"])),
                     api_key=args.api_key,
                     timeout=args.timeout,
                 )
+                content = response["choices"][0]["message"]["content"]
+                if not isinstance(content, str) or not content.strip():
+                    raise ValueError("Empty chat response")
                 checks.append(Check("chat_probe", "OK", "Tiny /chat/completions probe succeeded."))
             except urllib.error.HTTPError as exc:
                 detail = http_error_detail(exc)
@@ -413,7 +385,7 @@ def main() -> int:
                     message = f"Chat probe returned HTTP {exc.code}."
                     reason = "The configured chat endpoint rejected the target model probe."
                 checks.append(Check("chat_probe", status, message, (detail + "\n" if detail else "") + reason))
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
                 checks.append(Check("chat_probe", "FAIL", "Could not reach /chat/completions.", str(exc)))
                 next_actions.append("Start or repair the configured chat service before running this stage.")
         else:
@@ -423,7 +395,7 @@ def main() -> int:
         require_non_thinking = bool(args.require_non_thinking or target.get("require_non_thinking"))
         if args.stage == "translate" and str(target.get("model_class", "")).startswith("reasoning"):
             require_non_thinking = True
-        if should_probe_behavior:
+        if should_probe_behavior and not args.skip_chat_probe and not any(c.status == "FAIL" for c in checks):
             behavior_out = args.behavior_json_out
             if not behavior_out and args.json_out:
                 behavior_out = str(Path(args.json_out).with_suffix(".behavior.json"))

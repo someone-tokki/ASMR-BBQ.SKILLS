@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -11,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from subtitle_io import format_srt_timestamp, parse_srt_text
+from workflow_io import file_digest, write_json
 
 
 @dataclass
@@ -144,13 +144,6 @@ def run_ffmpeg_split(audio_path: Path, window: Window, left_path: Path, right_pa
     subprocess.run(right_command, check=True)
 
 
-def write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temp.replace(path)
-
-
 def render_review(manifest: dict[str, Any]) -> str:
     lines = [
         "# Channel Recovery Review",
@@ -168,6 +161,7 @@ def render_review(manifest: dict[str, Any]) -> str:
         "",
         "```bash",
         "python scripts/transcribe_openai_audio.py \\",
+        "  --project-root \"$PROJECT_ROOT\" \\",
         f"  {manifest['artifacts']['clips_dir']!r} \\",
         f"  --out-dir {manifest['artifacts']['asr_out_dir']!r} \\",
         "  --base-url \"$ASR_BASE_URL\" \\",
@@ -175,6 +169,7 @@ def render_review(manifest: dict[str, Any]) -> str:
         "  --glob \"*.wav\"",
         "",
         "python scripts/transcribe_whisper.py \\",
+        "  --project-root \"$PROJECT_ROOT\" \\",
         f"  {manifest['artifacts']['clips_dir']!r} \\",
         f"  --out-dir {manifest['artifacts']['asr_out_dir']!r} \\",
         "  --model \"$ASR_MODEL\" \\",
@@ -255,8 +250,8 @@ def main() -> int:
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing recovery clips.")
     args = parser.parse_args()
 
-    audio_path = Path(args.audio)
-    out_dir = Path(args.out_dir)
+    audio_path = Path(args.audio).resolve()
+    out_dir = Path(args.out_dir).resolve()
     if not audio_path.exists():
         raise SystemExit(f"Audio file not found: {audio_path}")
     duration = audio_duration(audio_path)
@@ -294,6 +289,9 @@ def main() -> int:
                 Path(item["right_clip"]),
                 overwrite=args.overwrite,
             )
+
+            for key in ("left_clip", "right_clip"):
+                item[key + "_sha256"] = file_digest(Path(item[key]))
 
     manifest_path = out_dir / "channel_recovery_manifest.json"
     review_path = out_dir / "channel_recovery_review.md"

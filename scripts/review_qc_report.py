@@ -9,7 +9,8 @@ import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from subtitle_io import Subtitle, format_srt_timestamp, parse_srt_text
+from subtitle_io import checked_srt, format_srt_timestamp, Subtitle
+from workflow_io import file_digest, read_json, visible_files
 
 
 HIGH_RISK_CATEGORIES = {"semantic", "omission", "hallucination", "terminology", "role_tone"}
@@ -42,14 +43,22 @@ class ReviewItem:
     notes: str = ""
 
 
-def read_json(path: Path) -> object:
-    return json.loads(path.read_text(encoding="utf-8"))
+def load_verified_report(path, asr_dir=None, zh_dir=None):
+    report = read_json(path)
+    marker = Path(str(path) + ".status.json")
+    if marker.exists():
+        state = read_json(marker)
+        if state.get("status") != "complete" or state.get("sha256") != file_digest(path):
+            raise ValueError("Incomplete or changed QC report")
+        for name, checksum in state["inputs"].items():
+            directory = asr_dir if name.endswith(".ja.asr.srt") else zh_dir
+            if directory and file_digest(directory / name) != checksum:
+                raise ValueError(f"QC input changed: {name}")
+    return report
 
 
 def load_srt_map(path: Path) -> dict[int, Subtitle]:
-    if not path.exists():
-        return {}
-    return {subtitle.index: subtitle for subtitle in parse_srt_text(path.read_text(encoding="utf-8"))}
+    return {subtitle.index: subtitle for subtitle in checked_srt(path)}
 
 
 def zh_path_for(ja_name: str, zh_dir: Path | None) -> Path | None:
@@ -115,30 +124,32 @@ def stable_issue_id(file_name: str, index: int, problem: str, suggest: str) -> s
 
 
 def normalize_report(qc_report: object, *, asr_dir: Path | None, zh_dir: Path | None) -> list[ReviewItem]:
-    if not isinstance(qc_report, dict):
+    if not isinstance(qc_report, dict) or not qc_report:
         raise ValueError("QC report must be a JSON object mapping file names to issue arrays")
 
     items: list[ReviewItem] = []
+    if zh_dir and {name.removesuffix(".ja.asr.srt") + ".zh.srt" for name in qc_report} != {
+            p.name for p in visible_files(zh_dir, "*.zh.srt")}:
+        raise ValueError("QC report does not cover the translation directory")
+    if asr_dir and set(qc_report) != {p.name for p in visible_files(asr_dir, "*.ja.asr.srt")}:
+        raise ValueError("QC report does not cover the ASR directory")
     seen_ids: set[str] = set()
     for file_name in sorted(qc_report):
         raw_issues = qc_report[file_name]
-        if not isinstance(raw_issues, list):
-            continue
+        if (not isinstance(raw_issues, list) or Path(file_name).name != file_name
+                or not file_name.endswith(".ja.asr.srt")):
+            raise ValueError("Invalid QC file or issue list")
 
         ja_subs = load_srt_map(asr_path_for(file_name, asr_dir)) if asr_dir else {}
         zh_subs = load_srt_map(zh_path_for(file_name, zh_dir)) if zh_dir else {}
         for raw_issue in raw_issues:
-            if not isinstance(raw_issue, dict):
-                continue
-            try:
-                index = int(raw_issue["i"])
-            except Exception:
-                continue
-            problem = str(raw_issue.get("problem", "")).strip()
-            suggest = str(raw_issue.get("suggest", "")).strip()
-            if not problem and not suggest:
-                continue
-
+            if (not isinstance(raw_issue, dict) or type(raw_issue.get("i")) is not int or raw_issue["i"] < 1
+                    or any(not isinstance(raw_issue.get(k), str) or not raw_issue[k].strip() for k in ("problem", "suggest"))):
+                raise ValueError("Invalid QC issue")
+            index = raw_issue["i"]
+            if (asr_dir and index not in ja_subs) or (zh_dir and index not in zh_subs):
+                raise ValueError("Unknown QC target")
+            problem, suggest = raw_issue["problem"].strip(), raw_issue["suggest"].strip()
             issue_id = stable_issue_id(file_name, index, problem, suggest)
             if issue_id in seen_ids:
                 continue
@@ -264,7 +275,7 @@ def main() -> int:
 
     qc_path = Path(args.qc_report)
     items = normalize_report(
-        read_json(qc_path),
+        load_verified_report(qc_path, Path(args.asr_dir) if args.asr_dir else None, Path(args.zh_dir) if args.zh_dir else None),
         asr_dir=Path(args.asr_dir) if args.asr_dir else None,
         zh_dir=Path(args.zh_dir) if args.zh_dir else None,
     )

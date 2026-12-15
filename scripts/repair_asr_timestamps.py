@@ -9,7 +9,8 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Iterable
 
-from subtitle_io import Subtitle, compose_srt_text, parse_srt_text
+from subtitle_io import compose_srt_text, parse_srt_text, Subtitle
+from workflow_io import read_json, visible_files, write_text_atomic
 
 
 @dataclass
@@ -32,10 +33,6 @@ def ms(value: timedelta) -> int:
     return int(round(value.total_seconds() * 1000))
 
 
-def timedelta_ms(value: int) -> timedelta:
-    return timedelta(milliseconds=value)
-
-
 def parse_srt_file(path: Path) -> list[Subtitle]:
     return parse_srt_text(path.read_text(encoding="utf-8"))
 
@@ -44,16 +41,20 @@ def iter_asr_srt_files(paths: Iterable[Path]) -> list[Path]:
     files: list[Path] = []
     for path in paths:
         if path.is_dir():
-            files.extend(sorted(path.glob("*.ja.asr.srt")))
+            files.extend(visible_files(path, "*.ja.asr.srt"))
         elif path.name.endswith(".ja.asr.srt"):
             files.append(path)
     return sorted(dict.fromkeys(files))
 
 
 def matching_zh_path(ja_path: Path, zh_dir: Path | None) -> Path | None:
-    if zh_dir is None:
-        return None
-    return zh_dir / ja_path.name.replace(".ja.asr.srt", ".zh.srt")
+    root = ja_path.parent.parent
+    candidates = [zh_dir, ja_path.parent, root / "srt_work", root / "promo_srt_work", root / "zh"]
+    if (root / "project_config.json").exists():
+        paths = read_json(root / "project_config.json").get("paths", {})
+        candidates.extend(Path(paths[k]) for k in ("zh_srt_dir", "promo_zh_srt_dir") if paths.get(k))
+    name = ja_path.name.removesuffix(".ja.asr.srt") + ".zh.srt"
+    return next((p / name for p in candidates if p and (p / name).is_file()), None)
 
 
 def backup_file(path: Path, backup_dir: Path) -> Path:
@@ -317,7 +318,7 @@ def main() -> int:
                 if changed:
                     assert backup_dir is not None
                     backup_path = rel(backup_file(path, backup_dir))
-                    path.write_text(compose_srt_text(repaired), encoding="utf-8")
+                    write_text_atomic(path, compose_srt_text(repaired))
                     changed_files += 1
                     status = "fixed"
                 elif issues:
@@ -354,7 +355,7 @@ def main() -> int:
     print_report(report)
     has_errors = any(issue.level == "error" for issue in all_issues)
     has_warnings = any(issue.level == "warning" for issue in all_issues)
-    if has_errors:
+    if has_errors or blocked_files:
         return 1
     if args.warnings_as_errors and has_warnings:
         return 1

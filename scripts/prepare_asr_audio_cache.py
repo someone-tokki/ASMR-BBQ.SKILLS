@@ -3,26 +3,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 import subprocess
-import wave
-from datetime import datetime, timezone
+import tempfile
 from pathlib import Path
 from typing import Any
 
-
-AUDIO_EXTENSIONS = {".wav", ".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".webm"}
-
-
-def now_utc() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-
-
-def collect_audio(input_path: Path, pattern: str, recursive: bool) -> list[Path]:
-    if input_path.is_file():
-        return [input_path] if not input_path.name.startswith("._") and input_path.suffix.lower() in AUDIO_EXTENSIONS else []
-    glob_pattern = f"**/{pattern}" if recursive else pattern
-    return sorted(path for path in input_path.glob(glob_pattern) if path.is_file() and not path.name.startswith("._") and path.suffix.lower() in AUDIO_EXTENSIONS)
+from media_inputs import audio_duration, collect_audio
+from workflow_io import digest, file_digest, now_utc, read_json, write_json
 
 
 def wav_only_inputs_from_report(path: Path) -> tuple[Path, set[str]]:
@@ -50,19 +39,6 @@ def relative_to_source(path: Path, source_root: Path) -> str:
         return path.as_posix()
 
 
-def wav_duration(path: Path) -> float | None:
-    if path.suffix.lower() != ".wav":
-        return None
-    try:
-        with wave.open(path.as_posix(), "rb") as handle:
-            rate = handle.getframerate()
-            if rate:
-                return handle.getnframes() / float(rate)
-    except Exception:
-        return None
-    return None
-
-
 def ffmpeg_available() -> bool:
     return shutil.which("ffmpeg") is not None
 
@@ -73,6 +49,10 @@ def safe_stem(path: Path) -> str:
 
 
 def build_segments(duration: float | None, *, segment_sec: float, overlap_sec: float) -> list[dict[str, Any]]:
+    if not (math.isfinite(segment_sec) and 0 <= overlap_sec < segment_sec and segment_sec - overlap_sec >= 0.001):
+        raise ValueError("Require finite segment_sec and 0 <= overlap_sec <= segment_sec - 0.001")
+    if duration is not None and not math.isfinite(duration):
+        raise ValueError("Non-finite duration")
     if not duration or duration <= 0:
         return [
             {
@@ -125,24 +105,37 @@ def normalize_audio(source: Path, target: Path, *, force: bool, output_format: s
     ]
     if output_format == "mp3":
         command.extend(["-codec:a", "libmp3lame", "-b:a", "64k"])
-    command.append(target.as_posix())
-    subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    with tempfile.TemporaryDirectory(dir=target.parent) as work:
+        output = Path(work) / target.name
+        subprocess.run([*command, str(output)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        output.replace(target)
     return "created"
 
 
 def prepare_file(audio: Path, cache_root: Path, *, segment_sec: float, overlap_sec: float, normalize: bool, output_format: str, force: bool) -> dict[str, Any]:
-    track_dir = cache_root / safe_stem(audio)
-    track_dir.mkdir(parents=True, exist_ok=True)
+    audio = audio.resolve()
+    track_dir = cache_root.resolve() / f"{safe_stem(audio)}__{digest(str(audio))[:10]}_{output_format}"
     normalized_channels = 2 if output_format == "mp3" else 1
-    normalized = track_dir / f"normalized_16k_{'stereo' if normalized_channels == 2 else 'mono'}.{output_format}"
-    duration = wav_duration(audio)
+    normalized = track_dir / f"{audio.stem}.{output_format}"
+    duration = audio_duration(audio)
+    segments = build_segments(duration, segment_sec=segment_sec, overlap_sec=overlap_sec)
+    meta = track_dir / "segments.json"
+    prior = read_json(meta) if meta.exists() else {}
+    source_hash = file_digest(audio)
     normalize_status = "not_requested"
     if normalize:
-        normalize_status = normalize_audio(audio, normalized, force=force, output_format=output_format)
-    segments = build_segments(duration, segment_sec=segment_sec, overlap_sec=overlap_sec)
+        if normalized.exists() and (prior.get("normalized_audio") != str(normalized) or
+                                    prior.get("normalized_sha256") != file_digest(normalized)):
+            raise ValueError(f"Refusing to replace unverified cache: {normalized}")
+        normalize_status = normalize_audio(audio, normalized, force=force or prior.get("source_sha256") != source_hash,
+                                           output_format=output_format)
+        if normalize_status == "ffmpeg_unavailable":
+            raise SystemExit("Normalization requires ffmpeg")
     record = {
         "version": 1,
         "source_audio": audio.as_posix(),
+        "source_sha256": source_hash,
+        "normalized_sha256": file_digest(normalized) if normalize else "",
         "track_dir": track_dir.as_posix(),
         "normalized_audio": normalized.as_posix() if normalize_status in {"created", "cached"} else "",
         "normalized_channels": normalized_channels if normalize_status in {"created", "cached"} else 0,
@@ -155,7 +148,7 @@ def prepare_file(audio: Path, cache_root: Path, *, segment_sec: float, overlap_s
         "vad_policy": "VAD is intentionally not applied here. If later enabled, it must preserve quiet whispers, breaths, and important pauses.",
         "updated_at": now_utc(),
     }
-    (track_dir / "segments.json").write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    write_json(meta if normalize else track_dir / "plan.json", record)
     return record
 
 
@@ -170,7 +163,7 @@ def main() -> int:
     parser.add_argument("--normalize", action="store_true", help="Use ffmpeg to create normalized audio; MP3 caches preserve stereo and WAV caches use mono.")
     parser.add_argument("--normalize-format", choices=["wav", "mp3"], default="wav", help="Use a 16 kHz stereo MP3 for faster WAV-only ASR I/O; WAV preparation remains 16 kHz mono by default.")
     parser.add_argument("--wav-only-report", default="", help="Required for temporary MP3 conversion; restricts conversion to resolver-approved WAV-only tracks.")
-    parser.add_argument("--cleanup-mp3", action="store_true", help="Delete only generated normalized_16k_stereo.mp3 cache files, then exit.")
+    parser.add_argument("--cleanup-mp3", action="store_true", help="Delete only verified generated MP3 cache files, then exit.")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--json-out", default="")
     args = parser.parse_args()
@@ -180,9 +173,17 @@ def main() -> int:
     if args.cleanup_mp3:
         removed = 0
         if cache_root.exists():
-            for prepared in cache_root.rglob("normalized_16k_*.mp3"):
-                prepared.unlink()
-                removed += 1
+            for meta in cache_root.glob("*_mp3/segments.json"):
+                record = read_json(meta)
+                source = Path(record["source_audio"])
+                prepared = meta.parent / f"{source.stem}.mp3"
+                if (meta.parent.name == f"{safe_stem(source)}__{digest(str(source))[:10]}_mp3"
+                        and prepared.is_file() and not prepared.is_symlink()
+                        and prepared.resolve().is_relative_to(cache_root.resolve())
+                        and str(prepared.resolve()) == record.get("normalized_audio")
+                        and file_digest(prepared) == record.get("normalized_sha256")):
+                    prepared.unlink()
+                    removed += 1
         print(json.dumps({"cache_dir": cache_root.as_posix(), "removed_mp3_files": removed}, ensure_ascii=False))
         return 0
     audio_files = collect_audio(input_path, args.glob, args.recursive)

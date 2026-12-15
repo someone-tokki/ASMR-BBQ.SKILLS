@@ -56,7 +56,9 @@ def folder_lines(scope: dict[str, Any]) -> list[str]:
 
 
 def existing_asr_lines(source_root: Path) -> list[str]:
-    matches = sorted(path for path in source_root.rglob("*.ja.asr.srt") if not path.name.startswith("._"))
+    from asr_resume import srt_is_complete
+    matches = sorted(p for p in source_root.rglob("*.ja.asr.srt") if not p.name.startswith("._")
+                     and "channel_recovery" not in p.parts and srt_is_complete(p))
     if not matches:
         return ["- 未发现可复用的 `.ja.asr.srt`。"]
     return [f"- 已发现可复用 ASR：{path.relative_to(source_root).as_posix()}" for path in matches]

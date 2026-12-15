@@ -207,5 +207,46 @@ class QcClosureTests(unittest.TestCase):
         self.assertFalse(third["apply_allowed"])
 
 
+    def test_review_cannot_retarget_or_redirect(self):
+        for field, value in (("index", 2), ("file", "other.ja.asr.srt"), ("current_zh", "改写"), ("zh_path", "copy.zh.srt")):
+            with self.subTest(field=field):
+                items = self.closed_items()
+                items[0][field] = value
+                self.assertFalse(validate_items(self.expected_items(), items)[1])
+        items = self.closed_items()
+        closure, passed = validate_items(self.expected_items(), items)
+        self.assertTrue(passed)
+        copy = self.zh_dir / "copy.zh.srt"
+        copy.write_text(SRT_ZH)
+        items[0]["zh_path"] = str(copy)
+        _, failed = apply_items(items, zh_dir=self.zh_dir, closure_allowances={i["issue_id"]:i for i in closure["items"]},
+                                apply=True, allow_stale=False, backup_dir=None)
+        self.assertTrue(failed)
+        self.assertEqual(copy.read_text(), SRT_ZH)
+
+    def test_deferred_acceptance_is_skipped_and_valid_changes_are_idempotent(self):
+        reviewed = self.closed_items()
+        reviewed[0]["evidence_summary"] = "仅凭印象"
+        reviewed[1].update(decision="accept", replacement="靠近一点。", evidence_summary="日文支持该含义")
+        closure, passed = validate_items(self.expected_items(), reviewed)
+        self.assertTrue(passed)
+        for status in ("applied", "already_correct"):
+            results, failed = apply_items(reviewed, zh_dir=self.zh_dir,
+                                          closure_allowances={i["issue_id"]:i for i in closure["items"]},
+                                          apply=True, allow_stale=False, backup_dir=None)
+            self.assertFalse(failed)
+            self.assertIn(status, [i.status for i in results])
+        self.assertIn("先生", (self.zh_dir / "track.zh.srt").read_text())
+
+    def test_missing_and_conflicting_decisions_are_reported_together(self):
+        expected = self.expected_items()
+        other = dict(expected[0], issue_id="another")
+        items = self.closed_items()
+        report, passed = validate_items([*expected, other], [*items[:2], dict(items[0], issue_id="another")])
+        self.assertFalse(passed)
+        self.assertEqual(report["summary"]["unresolved"], 1)
+        self.assertEqual(report["summary"]["invalid"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

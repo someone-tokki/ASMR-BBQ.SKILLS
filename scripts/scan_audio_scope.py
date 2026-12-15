@@ -3,21 +3,17 @@ from __future__ import annotations
 
 import argparse
 import json
-import wave
 from pathlib import Path
 from typing import Any
 
+from media_inputs import collect_audio, wav_duration
 
-AUDIO_EXTENSIONS = {".wav", ".flac", ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".webm"}
+
 NO_SE_MARKERS = ("no se", "nose", "no_se", "no-se", "無se", "无se", "seなし", "se抜き")
 MAIN_MARKERS = ("本編", "本篇", "main", "track", "トラック")
 BONUS_MARKERS = ("ex", "extra", "bonus", "特典", "おまけ", "番外")
 TRIAL_MARKERS = ("trial", "sample", "体験", "試聴", "试听", "promo", "プロモ")
 SE_BGM_MARKERS = ("bgm", "se", "効果音", "環境音")
-
-
-def is_audio(path: Path) -> bool:
-    return path.is_file() and not path.name.startswith("._") and path.suffix.lower() in AUDIO_EXTENSIONS
 
 
 def classify_folder(path: Path) -> list[str]:
@@ -36,20 +32,6 @@ def classify_folder(path: Path) -> list[str]:
     return tags or ["audio"]
 
 
-def wav_duration(path: Path) -> float | None:
-    if path.suffix.lower() != ".wav":
-        return None
-    try:
-        with wave.open(path.as_posix(), "rb") as handle:
-            frames = handle.getnframes()
-            rate = handle.getframerate()
-            if rate:
-                return frames / float(rate)
-    except Exception:
-        return None
-    return None
-
-
 def folder_key(root: Path, audio: Path) -> str:
     try:
         rel_parent = audio.parent.relative_to(root)
@@ -59,7 +41,7 @@ def folder_key(root: Path, audio: Path) -> str:
 
 
 def scan(root: Path) -> dict[str, Any]:
-    audio_files = sorted(path for path in root.rglob("*") if is_audio(path))
+    audio_files = collect_audio(root, recursive=True)
     folders: dict[str, dict[str, Any]] = {}
     for audio in audio_files:
         key = folder_key(root, audio)
@@ -68,7 +50,7 @@ def scan(root: Path) -> dict[str, Any]:
             {
                 "folder": key,
                 "path": (root / key).as_posix() if key != "." else root.as_posix(),
-                "tags": classify_folder(root / key if key != "." else root),
+                "tags": classify_folder(Path(key)),
                 "audio_count": 0,
                 "known_duration_sec": 0.0,
                 "unknown_duration_count": 0,
@@ -97,7 +79,7 @@ def scan(root: Path) -> dict[str, Any]:
     folder_list = sorted(folders.values(), key=lambda item: item["folder"])
     return {
         "version": 1,
-        "source_root": root.as_posix(),
+        "source_root": root.resolve().as_posix(),
         "audio_folder_count": len(folder_list),
         "audio_file_count": len(audio_files),
         "folders": folder_list,

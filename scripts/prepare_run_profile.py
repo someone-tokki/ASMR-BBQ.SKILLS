@@ -4,9 +4,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from check_preflight import CONFIRMATION_SOURCES, PREFLIGHT_MARKER, REQUIRED_CONFIRMATION_ITEMS, validate
+from manage_model_profile import DEFAULT_PROFILE
+from track_scope import freeze_tracks, signature
+from workflow_io import now_utc, write_json
 
 
 PROFILE_NAME = "run_profile.json"
@@ -14,22 +18,14 @@ QUALITY_MODES = {"draft", "standard", "premium", "polish"}
 OUTPUT_FORMATS = {"vtt", "srt", "both"}
 CHUNK_PRESETS = {"safe", "fast", "turbo"}
 QC_TIERS = {"off", "light", "standard", "deep", "two-pass"}
-CONFIRMATION_SOURCES = {"explicit_user", "user_default_authorized", "imported_existing"}
+
 WAV_ONLY_ASR_STRATEGIES = {"not_applicable", "mp3_cache", "original_wav"}
-REQUIRED_CONFIRMATION_ITEMS = {"scope", "quality_mode", "asr", "translate", "qc", "output_format"}
-PREFLIGHT_MARKER = "<!-- ASMR-PREFLIGHT v1 required-items: scope,quality_mode,asr,translate,qc,output_format,wav_only_asr_strategy -->"
-
-
 MODE_DEFAULTS = {
     "draft": {"chunk_preset": "turbo", "qc_tier": "off", "learning_loop": False},
     "standard": {"chunk_preset": "fast", "qc_tier": "two-pass", "learning_loop": True},
     "premium": {"chunk_preset": "safe", "qc_tier": "two-pass", "learning_loop": True},
     "polish": {"chunk_preset": "safe", "qc_tier": "two-pass", "learning_loop": True},
 }
-
-
-def now_utc() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
 def profile_path(project_root: Path) -> Path:
@@ -57,6 +53,8 @@ def stage(backend: str, base_url: str, model: str, *, reuse_existing: bool | Non
 
 def questionnaire_record(path_value: str, project_root: Path) -> dict[str, str]:
     path = Path(path_value)
+    if not path.is_absolute() and (project_root / path).is_file():
+        path = project_root / path
     if not path.is_file():
         raise SystemExit(f"Mandatory preflight questionnaire not found: {path}")
     content = path.read_text(encoding="utf-8")
@@ -70,55 +68,8 @@ def questionnaire_record(path_value: str, project_root: Path) -> dict[str, str]:
     return {"path": stored_path, "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest()}
 
 
-def missing_fields(profile: dict[str, Any]) -> list[str]:
-    missing: list[str] = []
-    for key in ("quality_mode", "output_format", "scope"):
-        if not profile.get(key):
-            missing.append(key)
-    if profile.get("scope") == "ask":
-        missing.append("scope_confirmation")
-    if profile.get("scope") in {"selected_dirs", "selected_files"}:
-        if profile.get("scope") == "selected_dirs" and not profile.get("selected_audio_dirs"):
-            missing.append("selected_audio_dirs")
-        if profile.get("scope") == "selected_files" and not profile.get("selected_audio_files"):
-            missing.append("selected_audio_files")
-    if profile.get("scope") == "all" and not (
-        profile.get("audio_scope_summary")
-        or profile.get("audio_scope_report")
-        or profile.get("preflight_questions_presented") is True
-    ):
-        missing.append("audio_scope_summary_or_report")
-    if profile.get("confirmed"):
-        if profile.get("confirmation_source") not in CONFIRMATION_SOURCES:
-            missing.append("confirmation_source")
-        if profile.get("confirmation_source") == "user_default_authorized" and not profile.get("confirmation_text"):
-            missing.append("confirmation_text")
-        if profile.get("preflight_questions_presented") is not True:
-            missing.append("preflight_questions_presented")
-        questionnaire = profile.get("preflight_questionnaire", {})
-        if not isinstance(questionnaire, dict) or not questionnaire.get("path") or not questionnaire.get("sha256"):
-            missing.append("preflight_questionnaire")
-        confirmed_items = set(profile.get("confirmed_items", []))
-        for item in sorted(REQUIRED_CONFIRMATION_ITEMS - confirmed_items):
-            missing.append(f"confirmed_items.{item}")
-    preparation = profile.get("asr_audio_preparation", {})
-    if preparation.get("wav_only_choice_required") is True:
-        if preparation.get("wav_only_strategy") not in {"mp3_cache", "original_wav"}:
-            missing.append("asr_audio_preparation.wav_only_strategy")
-        if not preparation.get("wav_only_report"):
-            missing.append("asr_audio_preparation.wav_only_report")
-        if profile.get("confirmed") and "wav_only_asr_strategy" not in set(profile.get("confirmed_items", [])):
-            missing.append("confirmed_items.wav_only_asr_strategy")
-    stages = profile.get("stages", {})
-    for name in ("asr", "translate", "qc"):
-        current = stages.get(name, {})
-        if not current.get("backend"):
-            missing.append(f"{name}.backend")
-        if not current.get("model"):
-            missing.append(f"{name}.model")
-        if name in {"translate", "qc"} and current.get("backend") not in {"none", "off"} and not current.get("base_url"):
-            missing.append(f"{name}.base_url")
-    return missing
+def missing_fields(profile: dict[str, Any], root: Path | None = None) -> list[str]:
+    return validate({**profile, "_preflight_profile_root": str(root or Path.cwd())}, "all")
 
 
 def build_profile(args: argparse.Namespace, existing: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -127,7 +78,7 @@ def build_profile(args: argparse.Namespace, existing: dict[str, Any] | None = No
     qc_tier = args.qc_tier or mode_defaults["qc_tier"]
     chunk_preset = args.chunk_preset or mode_defaults["chunk_preset"]
     profile: dict[str, Any] = {
-        "version": 1,
+        "version": 2,
         "created_at": created_at,
         "updated_at": now_utc(),
         "confirmed": bool(args.confirmed),
@@ -147,8 +98,8 @@ def build_profile(args: argparse.Namespace, existing: dict[str, Any] | None = No
         "audio_scope_report": args.audio_scope_report,
         "quality_mode": args.quality_mode,
         "scope": args.scope,
-        "selected_audio_dirs": split_values(args.selected_audio_dir),
-        "selected_audio_files": split_values(args.selected_audio_file),
+        "selected_audio_dirs": args.selected_audio_dir,
+        "selected_audio_files": args.selected_audio_file,
         "asr_audio_preparation": {
             "wav_only_choice_required": bool(args.wav_only_asr_required),
             "wav_only_strategy": args.wav_only_asr_strategy,
@@ -174,7 +125,18 @@ def build_profile(args: argparse.Namespace, existing: dict[str, Any] | None = No
         },
         "notes": split_values(args.note),
     }
-    profile["missing"] = missing_fields(profile)
+    for name in ("translate", "qc"):
+        if profile["stages"][name]["backend"] == "mcp":
+            profile["stages"][name].update(tool=getattr(args, name + "_tool", ""), base_url="")
+    root = Path(args.project_root).resolve()
+    errors = []
+    if args.confirmed:
+        try:
+            freeze_tracks(profile, root, getattr(args, "audio_source_report", ""))
+        except (KeyError, ValueError, OSError, TypeError) as exc:
+            errors.append(str(exc))
+    profile["profile_sha256"] = signature(profile)
+    profile["missing"] = errors + missing_fields(profile, root)
     if profile["missing"]:
         profile["confirmed"] = False
         profile["needs_user_confirmation"] = True
@@ -191,16 +153,19 @@ def main() -> int:
     parser.add_argument("--output-format", default="vtt", choices=sorted(OUTPUT_FORMATS))
     parser.add_argument("--chunk-preset", default="", choices=["", *sorted(CHUNK_PRESETS)])
     parser.add_argument("--qc-tier", default="", choices=["", *sorted(QC_TIERS)])
-    parser.add_argument("--asr-backend", default="auto")
-    parser.add_argument("--asr-base-url", default="")
-    parser.add_argument("--asr-model", default="large-v3")
+    parser.add_argument("--asr-backend", default=DEFAULT_PROFILE["stages"]["asr"]["backend"])
+    parser.add_argument("--asr-base-url", default=DEFAULT_PROFILE["stages"]["asr"]["base_url"])
+    parser.add_argument("--asr-model", default=DEFAULT_PROFILE["stages"]["asr"]["model"])
     parser.add_argument("--reuse-existing-asr", action="store_true")
-    parser.add_argument("--translate-backend", default="auto")
-    parser.add_argument("--translate-base-url", default="http://127.0.0.1:8000/v1")
-    parser.add_argument("--translate-model", default="Qwen2.5-32B-Instruct-GGUF-Q4_K_M")
-    parser.add_argument("--qc-backend", default="auto")
-    parser.add_argument("--qc-base-url", default="http://127.0.0.1:8000/v1")
-    parser.add_argument("--qc-model", default="Qwen2.5-32B-Instruct-GGUF-Q4_K_M")
+    parser.add_argument("--translate-backend", default=DEFAULT_PROFILE["stages"]["translate"]["backend"])
+    parser.add_argument("--translate-base-url", default=DEFAULT_PROFILE["stages"]["translate"]["base_url"])
+    parser.add_argument("--translate-model", default=DEFAULT_PROFILE["stages"]["translate"]["model"])
+    parser.add_argument("--qc-backend", default=DEFAULT_PROFILE["stages"]["qc"]["backend"])
+    parser.add_argument("--qc-base-url", default=DEFAULT_PROFILE["stages"]["qc"]["base_url"])
+    parser.add_argument("--qc-model", default=DEFAULT_PROFILE["stages"]["qc"]["model"])
+    parser.add_argument("--translate-tool", default="")
+    parser.add_argument("--qc-tool", default="")
+    parser.add_argument("--audio-source-report", default="")
     parser.add_argument("--confirmed", action="store_true")
     parser.add_argument("--confirmation-source", default="", choices=["", *sorted(CONFIRMATION_SOURCES)])
     parser.add_argument("--confirmation-text", default="", help="User confirmation text or concise summary.")
@@ -244,8 +209,9 @@ def main() -> int:
     if existing and not args.overwrite:
         raise SystemExit(f"Run profile exists: {path}; pass --overwrite to replace it.")
     profile = build_profile(args, existing)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(profile, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if args.confirmed and not profile["confirmed"]:
+        raise SystemExit("Invalid confirmation: " + ", ".join(profile["missing"]))
+    write_json(path, profile)
     print(path.as_posix())
     if profile["needs_user_confirmation"]:
         print("NEEDS_USER_CONFIRMATION")

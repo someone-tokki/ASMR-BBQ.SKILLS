@@ -21,6 +21,8 @@ def parse_timestamp(value: str) -> timedelta:
     if not match:
         raise ValueError(f"Invalid timestamp: {value!r}")
     hours, minutes, seconds, milliseconds = match.groups()
+    if int(minutes) >= 60 or int(seconds) >= 60:
+        raise ValueError(f"Invalid timestamp: {value!r}")
     return timedelta(
         hours=int(hours),
         minutes=int(minutes),
@@ -30,7 +32,7 @@ def parse_timestamp(value: str) -> timedelta:
 
 
 def parse_srt_text(text: str) -> list[Subtitle]:
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").split("\n")
     subtitles: list[Subtitle] = []
     cursor = 0
     while cursor < len(lines):
@@ -51,7 +53,7 @@ def parse_srt_text(text: str) -> list[Subtitle]:
         cursor += 1
         if "-->" not in timing_line:
             raise ValueError(f"Missing timing separator at subtitle {index}")
-        start_text, end_text = [part.strip().split()[0] for part in timing_line.split("-->", 1)]
+        start_text, end_text = timing_line.split("-->", 1)
         start = parse_timestamp(start_text)
         end = parse_timestamp(end_text)
 
@@ -85,3 +87,54 @@ def compose_srt_text(subtitles: list[Subtitle]) -> str:
             )
         )
     return "\n\n".join(blocks) + ("\n" if blocks else "")
+
+def checked_srt(path) -> list[Subtitle]:
+    cues = parse_srt_text(path.read_text(encoding="utf-8-sig"))
+    if not cues or any(c.index != i or c.end <= c.start or not c.content.strip() for i, c in enumerate(cues, 1)):
+        raise ValueError(f"Empty or malformed subtitles: {path}")
+    return cues
+
+def vtt_time(value: timedelta) -> str:
+    return format_srt_timestamp(value).replace(",", ".")
+
+
+def compose_vtt(subtitles: list[Subtitle]) -> str:
+    lines = ["WEBVTT", ""]
+    for subtitle in subtitles:
+        lines.append(f"{vtt_time(subtitle.start)} --> {vtt_time(subtitle.end)}")
+        lines.extend(subtitle.content.splitlines())
+        lines.append("")
+    return "\n".join(lines)
+
+
+def parse_vtt_text(text: str) -> list[Subtitle]:
+    blocks = re.split(r"\n[ \t]*\n+", text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip())
+    if not re.fullmatch(r"WEBVTT(?:[ \t][^\n]*)?", blocks[0]):
+        raise ValueError("Invalid WEBVTT header")
+    cues = []
+    for block in blocks[1:]:
+        lines = block.splitlines()
+        if lines[0].split()[0] in {"NOTE", "STYLE", "REGION"}:
+            continue
+        if "-->" not in lines[0]:
+            lines.pop(0)
+        if len(lines) < 2 or "-->" not in lines[0]:
+            raise ValueError("Malformed VTT cue")
+        start, end = lines.pop(0).split("-->", 1)
+
+        def timestamp(value):
+            token = value.strip().split()[0]
+            if not re.fullmatch(r"(?:\d{2}:)?\d{2}:\d{2}\.\d{3}", token):
+                raise ValueError(f"Invalid VTT timing: {token}")
+            return parse_timestamp("00:" + token if token.count(":") == 1 else token)
+
+        cues.append(Subtitle(len(cues) + 1, timestamp(start), timestamp(end), "\n".join(lines)))
+    if not cues:
+        raise ValueError("WEBVTT has no cues")
+    return cues
+
+
+def read_subtitles(path) -> list[Subtitle]:
+    if path.suffix.lower() == ".vtt":
+        return parse_vtt_text(path.read_text(encoding="utf-8-sig"))
+    return checked_srt(path)

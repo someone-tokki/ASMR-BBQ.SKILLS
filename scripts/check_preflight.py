@@ -6,6 +6,20 @@ import hashlib
 import json
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
+
+from track_scope import signature
+
+
+ASR_BACKENDS = {
+    "local-asr-api": {"local-asr-api", "local-platform-asr-api", "local-service", "openai-compatible", "openai-audio", "api"},
+    "python-whisper": {"python-whisper", "openai-whisper", "whisper"},
+    "mlx_whisper": {"mlx_whisper", "mlx-whisper", "mlx"},
+}
+
+
+def canonical_asr(backend: str) -> str:
+    return next((key for key, aliases in ASR_BACKENDS.items() if backend in aliases), backend)
 
 
 MODEL_STAGES = {"asr", "translate", "qc"}
@@ -22,8 +36,9 @@ def load_profile(project_root: Path) -> dict[str, Any]:
             "The agent must ask the user to confirm ASR/translation/QC models, quality mode, scope, and output format before running."
         )
     profile = json.loads(path.read_text(encoding="utf-8"))
-    if isinstance(profile, dict):
-        profile["_preflight_profile_root"] = project_root.resolve().as_posix()
+    if not isinstance(profile, dict):
+        raise SystemExit("Invalid run_profile.json")
+    profile["_preflight_profile_root"] = project_root.resolve().as_posix()
     return profile
 
 
@@ -34,6 +49,9 @@ def require(condition: bool, message: str, errors: list[str]) -> None:
 
 def validate(profile: dict[str, Any], stage: str) -> list[str]:
     errors: list[str] = []
+    if profile.get("version") == 2:
+        require(bool(profile.get("tracks")), "No confirmed tracks", errors)
+        require(profile.get("profile_sha256") == signature(profile), "Profile changed after confirmation", errors)
     require(profile.get("confirmed") is True, "run_profile.json is not confirmed", errors)
     require(
         profile.get("confirmation_source") in CONFIRMATION_SOURCES,
@@ -96,21 +114,31 @@ def validate(profile: dict[str, Any], stage: str) -> list[str]:
         )
     for name in names:
         current = stages.get(name, {}) if isinstance(stages.get(name), dict) else {}
-        require(bool(current.get("backend")), f"{name}.backend is missing", errors)
+        backend = current.get("backend")
+        require(bool(backend), f"{name}.backend is missing", errors)
+        if backend in {"none", "off"} or (name == "qc" and current.get("tier") == "off"):
+            require(name == "qc" and profile.get("quality_mode") == "draft",
+                    f"{name} cannot be disabled in this mode", errors)
+            continue
+        if name == "asr" and (current.get("reuse_existing") or backend == "reuse_existing"):
+            continue
+        if backend == "mcp":
+            require(name != "asr" and bool(current.get("tool")), f"{name}.tool is missing", errors)
+            continue
         require(bool(current.get("model")), f"{name}.model is missing", errors)
-        if name == "asr":
-            require(
-                str(current.get("backend")) not in {"none", "off"},
-                "asr.backend cannot be none/off for a new ASR stage; use reuse_existing only when existing ASR is intentionally reused",
-                errors,
-            )
-        if name in {"translate", "qc"} and current.get("backend") not in {"none", "off"}:
-            require(bool(current.get("base_url")), f"{name}.base_url is missing", errors)
-            require(
-                str(current.get("model", "")).lower() not in {"large-v3", "whisper", "whisper-large-v3"},
-                f"{name}.model looks like an ASR model, not a chat model",
-                errors,
-            )
+        api_backend = backend in ASR_BACKENDS["local-asr-api"]
+        if name != "asr" or current.get("base_url") or (api_backend and profile.get("version") == 2):
+            url = urlsplit(current.get("base_url") or "")
+            require(url.scheme in {"http", "https"} and bool(url.hostname) and not (
+                url.username or url.password or url.query or url.fragment), f"{name}.base_url is missing or invalid", errors)
+        if name == "asr" and backend in ASR_BACKENDS["python-whisper"] | ASR_BACKENDS["mlx_whisper"]:
+            require(not current.get("base_url"), "Local Whisper does not use an API URL", errors)
+        if name == "asr" and backend == "auto" and current.get("base_url"):
+            from media_inputs import local_url
+            require(local_url(current["base_url"]), "Remote ASR requires explicit backend", errors)
+        if name != "asr":
+            require(str(current.get("model", "")).lower() not in {"large-v3", "whisper", "whisper-large-v3"},
+                    f"{name}.model looks like an ASR model", errors)
     return errors
 
 

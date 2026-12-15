@@ -114,6 +114,12 @@ python scripts/resolve_wav_only_asr_tracks.py \
 用户只回复部分项目时，保留已经确认的项目，明确列出其余未确认项目并停在这里；不得用推荐值补齐后开跑。只有用户没有填写 WAV 偏好，而选中范围又在解析后确实包含 WAV-only 轨道时，才允许为这个缺项补问一次。
 ```
 
+## 确认与实际调用
+
+使用[统一 CLI](cli_design.md)可以直接从一份确认单生成版本 2 记录。独立命令同样按扫描清单冻结交付范围、转写输入和成品名。要更改选择请重新生成确认记录。仅复用已有字幕且没有音源时，使用 `--scope all --reuse-existing-asr --audio-scope-summary "existing ASR"`，省略音频报告。
+
+新转写若使用 API，请移除 `--reuse-existing-asr`，并指定已确认的 `--asr-backend local-asr-api --asr-base-url "$ASR_BASE_URL"`。使用 MCP 时传入 `--translate-backend mcp --translate-tool "<tool>"` 或对应的 QC 参数，不需要 HTTP 地址。停用 QC 限于 draft。识别、翻译和 QC 的 API 凭证分别由环境变量提供。
+
 ## 落盘
 
 用户确认后写入：
@@ -148,7 +154,7 @@ python scripts/prepare_run_profile.py "$PROJECT_ROOT" \
   --overwrite
 ```
 
-如果用户选择全部，使用 `--scope all`，并保留 `--audio-scope-report "$PROJECT_ROOT/audio_scope_report.json"` 或 `--audio-scope-summary "..."`。如果用户指定具体文件，使用 `--scope selected_files --selected-audio-file "<file>"`。如果用户明确说“全部按默认/你决定/不用问”，可以使用 `--confirmation-source user_default_authorized --confirmation-text "<用户授权原话或摘要>"`；auto mode 自身不算授权。
+如果用户选择全部，使用 `--scope all`，并保留 `--audio-scope-report "$PROJECT_ROOT/audio_scope_report.json"`。如果用户指定具体文件，使用 `--scope selected_files --selected-audio-file "<file>"`。如果用户明确说“全部按默认/你决定/不用问”，可以使用 `--confirmation-source user_default_authorized --confirmation-text "<用户授权原话或摘要>"`；auto mode 自身不算授权。
 
 若 `wav_only_asr_report.json` 显示 `wav_only_choice_required=true`，在上述命令中额外写入确认结果；二选一：
 
@@ -193,14 +199,14 @@ python scripts/check_preflight.py "$PROJECT_ROOT" --stage qc
 `check_preflight.py` 只确认本轮选择已经落盘；进入翻译或 QC 这种 chat 模型阶段前，还要确认当前本地后端真的能调用目标模型：
 
 ```bash
-python scripts/prepare_model_stage.py "$PROJECT_ROOT" translate --previous-stage asr --from-config --api-key "$TRANSLATE_API_KEY"
-python scripts/prepare_model_stage.py "$PROJECT_ROOT" qc --previous-stage translate --from-config --api-key "$TRANSLATE_API_KEY"
+python scripts/prepare_model_stage.py "$PROJECT_ROOT" translate --previous-stage asr --from-config
+python scripts/prepare_model_stage.py "$PROJECT_ROOT" qc --previous-stage translate --from-config
 ```
 
 如果翻译模型是 Qwen3.x、reasoning 类、未知模型或新接入模型，翻译前还要跑行为探测：
 
 ```bash
-python scripts/prepare_model_stage.py "$PROJECT_ROOT" translate --previous-stage asr --from-config --api-key "$TRANSLATE_API_KEY" --probe-behavior --require-non-thinking --json-out "$PROJECT_ROOT/model_stage_translate.json"
+python scripts/prepare_model_stage.py "$PROJECT_ROOT" translate --previous-stage asr --from-config --probe-behavior --require-non-thinking --json-out "$PROJECT_ROOT/model_stage_translate.json"
 ```
 
 探测发现 hidden thinking、空响应、JSON 不稳定或短请求也明显超时，就停止并建议换非 reasoning instruct 模型，不要只靠调 chunk 硬跑。如果报告 `model_not_found`，先用 `/models` 里的精确 id 修正配置。如果报告 `model_load_failed`，或后端日志出现权重 shape / 架构不兼容，按模型/后端加载失败处理，不要误判为 no-thinking 限制导致所有 reasoning 模型不可用。如果普通请求可用、只有 no-thinking 请求失败，才归类为 `no_thinking_payload_rejected`。

@@ -3,24 +3,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from workflow_io import now_utc, write_json
+
 
 THINKING_MARKERS = ("<think>", "</think>", "thinking", "reasoning")
-
-
-def now_utc() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-
-
-def write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def request_json(url: str, *, api_key: str, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
@@ -78,7 +71,8 @@ def run_probe(url: str, *, api_key: str, model: str, style: str, no_thinking: bo
     response = request_json(url, api_key=api_key, payload=payload, timeout=timeout)
     elapsed = time.monotonic() - started
     content = response.get("choices", [{}])[0].get("message", {}).get("content", "")
-    summary = summarize_content(str(content))
+    content = content if isinstance(content, str) else ""
+    summary = summarize_content(content)
     return {
         "style": style,
         "no_thinking": no_thinking,
@@ -130,7 +124,10 @@ def classify(probes: list[dict[str, Any]], *, max_reasonable_sec: float) -> tupl
             no_thinking_clean = False
         if probe["style"] == "json":
             preview = str(probe.get("raw_preview", "")).strip()
-            if not (preview.startswith("{") and preview.endswith("}")):
+            try:
+                parsed = json.loads(preview)
+                json_ok = json_ok and isinstance(parsed, dict) and parsed.get("ok") is True
+            except ValueError:
                 json_ok = False
     if any_empty:
         notes.append("至少一个探测返回空响应，说明该模型/后端在当前参数下有空回包风险。")
@@ -140,7 +137,11 @@ def classify(probes: list[dict[str, Any]], *, max_reasonable_sec: float) -> tupl
         notes.append("探测中仍可见思考痕迹或思考标签，no-thinking 可能没有真正生效。")
     if not json_ok:
         notes.append("JSON 探测未稳定返回可解析对象，翻译/QC JSON 输出风险较高。")
-    if any_empty or slow_count >= 2 or not json_ok:
+    if not probes or any(p.get("status") != "ok" for p in probes):
+        return "probe_failed", notes
+    if not json_ok:
+        return "invalid_json", notes
+    if any_empty or slow_count >= 2:
         return "too_slow_reasoning_model", notes
     if no_thinking_clean is False:
         return "no_thinking_not_effective", notes
@@ -151,7 +152,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Probe whether a local chat model behaves like a fast non-reasoning model.")
     parser.add_argument("base_url")
     parser.add_argument("model")
-    parser.add_argument("--api-key", default="")
+    parser.add_argument("--api-key", default=os.getenv("MODEL_PROBE_API_KEY", ""))
     parser.add_argument("--timeout", type=float, default=20.0)
     parser.add_argument("--max-reasonable-sec", type=float, default=12.0)
     parser.add_argument("--json-out", default="")

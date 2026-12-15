@@ -48,6 +48,16 @@ Use this skill to run an agent-led Japanese ASMR subtitle workflow. The agent is
 - Do not mix ASR, partial files, reports, or review notes into final subtitle directories.
 - After changing workflow docs, tools, QC policy, config behavior, platform/backend rules, or output rules, update this `SKILL.md` in the same turn so the agent entrypoint stays current. If a change is only a log, report, fixture, or generated artifact with no agent-facing behavior change, verify `SKILL.md` and state that no content update was needed.
 
+## Workflow entry point
+
+Use `scripts/asmr_subtitle.py init|run|status|resume` as described in [CLI usage](docs/cli_design.md). Read [shared commands](docs/workflow_common.md) alongside the chosen script/no-script evidence guide. Each resume advances one stage. Require explicit review before applying changes, exporting or queuing learning. Do not silently accept a generated template.
+
+- Freeze delivery scope and resolved inputs in a version 2 profile. Reconfirm older summaries before new ASR. Use the mapped `stem` for every downstream stage. The directory `.` only selects direct children. Both MLX scripts also require `--project-root`.
+- Confirm an explicit base URL for API transcription. Automatic discovery is local. Confirm MCP tool names with `--translate-tool` or `--qc-tool`. Disabled QC and ASR reuse forbid direct calls. Use stage environment variables for credentials.
+- For long audio, pass `--segment-sec` and `--overlap-sec` to the transcription command. Restore with identical arguments. Review joins before delivery. Reuse only verified cache entries. Never overwrite an edited working subtitle without approval and a backup.
+- Only completed QC reports may enter closure. A plan or a deep-only pass cannot certify full coverage. Preserve deferred items for manual review. Verify final names, formats, timings and content against the confirmed inventory and reviewed SRTs.
+- Keep project metadata, local paths, personal notes, credentials and learning records out of uploads. Long-term rules require confirmed evidence and explicit approval. Use the local project log for development recovery.
+
 ## Standard Start
 
 For a new work:
@@ -174,14 +184,14 @@ ASR must use a Whisper-class model through `/audio/transcriptions` or the Python
 Before translation, mandatory QC, or any additional QC refinement, run `scripts/prepare_model_stage.py` for the target chat stage. This is separate from Preflight: Preflight confirms which models the run intends to use; model-stage preparation confirms the target local model is reachable and can answer right now. If translation and QC use different models, the QC stage check is a hard gate:
 
 ```bash
-python scripts/prepare_model_stage.py "$PROJECT_ROOT" translate --previous-stage asr --from-config --api-key "$TRANSLATE_API_KEY"
-python scripts/prepare_model_stage.py "$PROJECT_ROOT" qc --previous-stage translate --from-config --api-key "$TRANSLATE_API_KEY"
+python scripts/prepare_model_stage.py "$PROJECT_ROOT" translate --previous-stage asr --from-config
+python scripts/prepare_model_stage.py "$PROJECT_ROOT" qc --previous-stage translate --from-config
 ```
 
 When the selected translation model is Qwen3.x, reasoning-class, unknown, or newly configured, add behavior probing before bulk work:
 
 ```bash
-python scripts/prepare_model_stage.py "$PROJECT_ROOT" translate --previous-stage asr --from-config --api-key "$TRANSLATE_API_KEY" --probe-behavior --require-non-thinking --json-out "$PROJECT_ROOT/model_stage_translate.json"
+python scripts/prepare_model_stage.py "$PROJECT_ROOT" translate --previous-stage asr --from-config --probe-behavior --require-non-thinking --json-out "$PROJECT_ROOT/model_stage_translate.json"
 ```
 
 If behavior probing reports `too_slow_reasoning_model`, `no_thinking_not_effective`, blank responses, or unstable JSON, stop and recommend a non-reasoning instruct model instead of trying to solve the problem only by changing chunk size. If it reports `model_not_found`, use the exact model id from `/models`. If it reports `model_load_failed` or the backend logs show weight shape/architecture errors, treat that as a backend/model compatibility failure, not as proof that no-thinking controls broke all reasoning models. If plain requests work but `no_thinking_payload_rejected` appears, then the backend/model does not accept this Skill's no-thinking payload and must not be used for structured subtitle work until the payload is adapted.

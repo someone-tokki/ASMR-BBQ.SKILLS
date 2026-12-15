@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from subtitle_io import Subtitle, parse_srt_text
+from subtitle_io import parse_srt_text, Subtitle
+from workflow_io import visible_files
 
 
 @dataclass
@@ -44,7 +45,7 @@ def clean_pdf_page(text: str) -> str:
 
 def extract_pdf_pages(pdf: Path) -> list[str]:
     out = subprocess.check_output(["pdftotext", "-layout", str(pdf), "-"], text=True)
-    return [clean_pdf_page(page) for page in out.split("\f") if clean_pdf_page(page)]
+    return [clean_pdf_page(page) for page in out.removesuffix("\f").split("\f")]
 
 
 def read_srt_text(path: Path) -> tuple[str, list[Subtitle]]:
@@ -56,12 +57,16 @@ def best_page_window(asr_norm: str, pages: list[str], *, max_window: int = 12) -
     best = MatchResult(1, 1, 0.0, pages[0] if pages else "")
     page_norms = [normalize(page) for page in pages]
     for start in range(len(pages)):
+        if not page_norms[start]:
+            continue
         for end in range(start, min(len(pages), start + max_window)):
             script_norm = "".join(page_norms[start : end + 1])
             if not script_norm:
                 continue
-            # SequenceMatcher is expensive on very long text; compare to a length-near slice first.
-            ratio = SequenceMatcher(None, asr_norm, script_norm, autojunk=False).ratio()
+            matcher = SequenceMatcher(None, asr_norm, script_norm, autojunk=False)
+            if matcher.real_quick_ratio() <= best.ratio or matcher.quick_ratio() <= best.ratio:
+                continue
+            ratio = matcher.ratio()
             if ratio > best.ratio:
                 best = MatchResult(start + 1, end + 1, ratio, "\n".join(pages[start : end + 1]))
     return best
@@ -100,23 +105,19 @@ def main() -> int:
 
     pages = extract_pdf_pages(pdf)
     rows: list[str] = [
-        "# RJ01201653 ASR vs 初稿台本比对",
+        f"# {pdf.stem} ASR 与台本比对",
         "",
         f"- PDF pages parsed: {len(pages)}",
         "- Similarity is fuzzy text similarity after removing punctuation/spaces/numbers.",
-        "- EX フリートーク is expected to have no PDF script match.",
         "",
         "| Track | Best PDF pages | Similarity | ASR segments | Notes |",
         "|---|---:|---:|---:|---|",
     ]
 
     detail_sections: list[str] = []
-    for srt_path in sorted(asr_dir.glob("*.ja.asr.srt")):
+    for srt_path in visible_files(asr_dir, "*.ja.asr.srt"):
         text, subs = read_srt_text(srt_path)
         asr_norm = normalize(text)
-        if srt_path.name.startswith("EX."):
-            rows.append(f"| `{srt_path.stem}` | n/a | n/a | {len(subs)} | フリートーク; no script expected |")
-            continue
         match = best_page_window(asr_norm, pages)
         script_norm = normalize(match.script_text)
         suspicious = suspicious_segments(subs, script_norm)

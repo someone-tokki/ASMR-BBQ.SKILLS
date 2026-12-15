@@ -2,11 +2,10 @@
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import shutil
-import subprocess
 import struct
+import subprocess
 import sys
 import tempfile
 import wave
@@ -16,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from subtitle_io import format_srt_timestamp, parse_srt_text
+from workflow_io import write_json
 
 
 @dataclass
@@ -337,12 +337,9 @@ def merge_active_frames(frames: list[Frame], *, merge_gap: float, min_duration: 
         candidate = frame.active and (
             "main_asr_gap" in frame.reasons
             or "weak_main_asr_coverage" in frame.reasons
-            or frame.diff_db >= 5.0
+            or frame.side in {"left", "right"}
         )
         if not candidate:
-            if current:
-                groups.append(current)
-                current = []
             continue
         if current and frame.start > current[-1].end + merge_gap:
             groups.append(current)
@@ -356,13 +353,6 @@ def merge_active_frames(frames: list[Frame], *, merge_gap: float, min_duration: 
         if item:
             candidates.append(item)
     return candidates
-
-
-def write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temp.replace(path)
 
 
 def render_report(data: dict[str, Any]) -> str:

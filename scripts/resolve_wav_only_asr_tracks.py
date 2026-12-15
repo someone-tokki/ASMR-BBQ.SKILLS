@@ -7,20 +7,18 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
-import unicodedata
-from collections import defaultdict
+from collections import Counter
 from pathlib import Path
 from typing import Any
+
+from media_inputs import duration_error
+from select_asr_audio_source import path_warnings, track_key as normalized_key
+from workflow_io import digest
 
 
 MP3_EXTENSIONS = {".mp3"}
 WAV_EXTENSIONS = {".wav", ".wave"}
 DEFAULT_DURATION_TOLERANCE = 0.02
-NO_SE_PATTERNS = [r"無\s*se", r"无\s*se", r"se\s*なし", r"se\s*無し", r"se\s*抜き", r"no[-_\s]*se", r"without[-_\s]*se", r"効果音\s*なし", r"効果音\s*無し", r"効果音\s*抜き"]
-NO_SE_RE = [re.compile(pattern, re.IGNORECASE) for pattern in NO_SE_PATTERNS]
-UNSAFE_MP3_PATTERNS = [r"体験版", r"試聴", r"试听", r"sample", r"demo", r"preview"]
-UNSAFE_MP3_RE = [re.compile(pattern, re.IGNORECASE) for pattern in UNSAFE_MP3_PATTERNS]
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -37,43 +35,24 @@ def normalized_path(value: str, source_root: Path) -> str:
             return path.resolve().relative_to(source_root.resolve()).as_posix()
         except ValueError:
             return path.as_posix()
-    return path.as_posix().lstrip("./") or "."
+    return path.as_posix()
 
 
 def track_key(path: str) -> str:
-    text = unicodedata.normalize("NFKC", Path(path).stem).lower()
-    for pattern in NO_SE_RE:
-        text = pattern.sub("", text)
-    text = re.sub(r"[\s\-_.,，。・、/\\()[\]{}【】「」『』]+", "", text)
-    return text or unicodedata.normalize("NFKC", Path(path).stem).lower()
+    return normalized_key(Path(path))
 
 
-def duration_error(left: Any, right: Any) -> float | None:
-    try:
-        left_value = float(left)
-        right_value = float(right)
-    except (TypeError, ValueError):
-        return None
-    if left_value <= 0 or right_value <= 0:
-        return None
-    return abs(left_value - right_value) / max(left_value, right_value)
-
-
-def is_safe_mp3_candidate(item: dict[str, Any], *, target_duration: Any, tolerance: float) -> bool:
-    path = str(item.get("path", ""))
-    if str(item.get("extension", Path(path).suffix)).lower() not in MP3_EXTENSIONS:
+def is_safe_mp3_candidate(item: dict[str, Any], *, target_duration, tolerance: float,
+                          probe_unavailable: bool = False) -> bool:
+    path = str(item["path"])
+    if Path(path).suffix.lower() != ".mp3" or Path(path).name.startswith("._"):
         return False
-    if int(item.get("size_bytes", 0) or 0) < 256 * 1024:
-        return False
-    if any(pattern.search(path) for pattern in UNSAFE_MP3_RE):
+    if path_warnings(path, int(item.get("size_bytes") or 0)):
         return False
     error = duration_error(target_duration, item.get("duration_seconds"))
     if error is not None:
         return error <= tolerance
-    # ffprobe is optional on Windows/macOS. When it cannot inspect the native
-    # MP3, an exact normalized track-key match plus the preview/size safeguards
-    # above is safer than needlessly re-encoding the selected WAV.
-    return target_duration is not None and item.get("duration_seconds") is None
+    return probe_unavailable and bool(target_duration) and item.get("duration_seconds") is None
 
 
 def selected_scope_files(report: dict[str, Any], *, scope: str, selected_dirs: list[str], selected_files: list[str]) -> list[dict[str, Any]]:
@@ -88,7 +67,7 @@ def selected_scope_files(report: dict[str, Any], *, scope: str, selected_dirs: l
         if not isinstance(folder, dict):
             continue
         folder_name = normalized_path(str(folder.get("folder", "")), root)
-        folder_selected = scope == "all" or folder_name in wanted_dirs or "." in wanted_dirs
+        folder_selected = scope == "all" or folder_name in wanted_dirs
         for item in folder.get("files", []):
             if not isinstance(item, dict):
                 continue
@@ -101,6 +80,11 @@ def selected_scope_files(report: dict[str, Any], *, scope: str, selected_dirs: l
                 include = folder_selected
             if include:
                 selected.append({**item, "path": path})
+    found = {item["path"] for item in selected}
+    missing = (wanted_files - found if scope == "selected_files" else
+               wanted_dirs - {Path(p).parent.as_posix() for p in found} if scope == "selected_dirs" else set())
+    if missing or not found:
+        raise ValueError(f"No matching audio for selection: {sorted(missing)}")
     return selected
 
 
@@ -116,47 +100,47 @@ def preferred_no_se_by_counterpart(source_report: dict[str, Any]) -> dict[str, d
 
 def build_report(scope_report: dict[str, Any], source_report: dict[str, Any] | None, *, scope: str, selected_dirs: list[str], selected_files: list[str], asr_source_explicit: bool = False) -> dict[str, Any]:
     selected = selected_scope_files(scope_report, scope=scope, selected_dirs=selected_dirs, selected_files=selected_files)
-    by_track: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for item in selected:
-        by_track[track_key(str(item["path"]))].append(item)
-    preferred = preferred_no_se_by_counterpart(source_report or {})
-    source_files = [item for item in (source_report or {}).get("files", []) if isinstance(item, dict)]
-    native_mp3_tracks: list[dict[str, Any]] = []
-    wav_only_tracks: list[dict[str, Any]] = []
-    other_tracks: list[dict[str, Any]] = []
-    for key, items in sorted(by_track.items()):
-        preferred_items = [preferred[str(item["path"])] for item in items if str(item["path"]) in preferred]
-        if preferred_items:
-            candidate = sorted(preferred_items, key=lambda item: (str(item.get("extension", "")) not in MP3_EXTENSIONS, str(item.get("path", ""))))[0]
-            reason = "aligned_no_se_source"
-        else:
-            candidate = sorted(items, key=lambda item: (str(item.get("extension", "")).lower() not in MP3_EXTENSIONS, str(item["path"])))[0]
-            reason = "native_selected_scope_source"
-        # Scope identifies what receives subtitles; it does not force the same
-        # physical file to be the ASR input. Prefer an equivalent native MP3 over
-        # re-encoding the selected WAV unless the user explicitly pinned the source.
-        equivalent_mp3: list[dict[str, Any]] = []
-        if not asr_source_explicit and str(candidate.get("extension", Path(str(candidate.get("path", ""))).suffix)).lower() in WAV_EXTENSIONS:
-            tolerance = float((source_report or {}).get("duration_tolerance", DEFAULT_DURATION_TOLERANCE))
-            for source_item in source_files:
-                if Path(str(source_item.get("path", ""))).name.startswith("._"):
-                    continue
-                if track_key(str(source_item.get("path", ""))) != key:
-                    continue
-                if is_safe_mp3_candidate(source_item, target_duration=candidate.get("duration_sec"), tolerance=tolerance):
-                    equivalent_mp3.append(source_item)
-        if equivalent_mp3:
-            candidate = sorted(equivalent_mp3, key=lambda item: str(item.get("path", "")))[0]
-            match_error = duration_error(candidate.get("duration_seconds"), next((item.get("duration_sec") for item in items if item.get("duration_sec") is not None), None))
-            reason = "cross_directory_equivalent_native_mp3" if match_error is not None else "cross_directory_native_mp3_name_match_duration_unavailable"
-        extension = str(candidate.get("extension", Path(str(candidate.get("path", ""))).suffix)).lower()
-        record = {
-            "track_key": key,
-            "asr_input": str(candidate.get("path", "")),
-            "extension": extension,
-            "source_reason": reason,
-            "scope_files": sorted(str(item["path"]) for item in items),
-        }
+    report = source_report or {}
+    indexed = {item["path"]: item for item in report.get("files", [])}
+    preferred = preferred_no_se_by_counterpart(report)
+    tolerance = min(DEFAULT_DURATION_TOLERANCE, float(report.get("duration_tolerance", DEFAULT_DURATION_TOLERANCE)))
+    stems = Counter(Path(item["path"]).stem.casefold() for item in selected)
+    native_mp3_tracks, wav_only_tracks, other_tracks = [], [], []
+    pinned = report.get("user_selected")
+    for item in sorted(selected, key=lambda x: x["path"]):
+        original = item["path"]
+        path = Path(original)
+        key = track_key(original)
+        stem = path.stem
+        if stems[stem.casefold()] > 1:
+            stem = f"{stem}__{digest(original)[:10]}"
+        chosen, reason = original, "native_selected_scope_source"
+        target = indexed.get(original, {}).get("duration_seconds") or item.get("duration_sec")
+        if pinned:
+            matches = [p for p in indexed if p == pinned or
+                       (Path(p).parent.as_posix() == pinned and track_key(p) == key)]
+            if len(matches) != 1 or (len(selected) > 1 and pinned in indexed):
+                raise ValueError(f"Ambiguous explicit ASR input for {original}")
+            chosen, reason = matches[0], "user_override"
+        elif not asr_source_explicit:
+            if original in preferred:
+                chosen, reason = preferred[original]["path"], "aligned_no_se_source"
+            if Path(chosen).suffix.lower() in WAV_EXTENSIONS:
+                alternatives = [
+                    p for p, source in indexed.items()
+                    if track_key(p) == key and is_safe_mp3_candidate(
+                        source, target_duration=target, tolerance=tolerance,
+                        probe_unavailable=report.get("ffprobe_available") is False)
+                ]
+                if alternatives:
+                    chosen = min(alternatives, key=lambda p: (
+                        indexed[p].get("category") != "no_se",
+                        duration_error(target, indexed[p].get("duration_seconds")) or 0, p))
+                    reason = ("cross_directory_equivalent_native_mp3" if indexed[chosen].get("duration_seconds")
+                              else "cross_directory_native_mp3_name_match_duration_unavailable")
+        extension = Path(chosen).suffix.lower()
+        record = {"track_key": key, "stem": stem, "source": original, "asr_input": chosen,
+                  "extension": extension, "source_reason": reason, "scope_files": [original]}
         if extension in MP3_EXTENSIONS:
             native_mp3_tracks.append(record)
         elif extension in WAV_EXTENSIONS:

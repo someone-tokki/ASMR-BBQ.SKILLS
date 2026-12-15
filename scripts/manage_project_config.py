@@ -4,9 +4,10 @@ from __future__ import annotations
 import argparse
 import json
 import platform
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from workflow_io import now_utc, read_json as read_config, write_json as write_config
 
 
 CONFIG_NAME = "project_config.json"
@@ -14,10 +15,6 @@ CONFIG_VERSION = 1
 OUTPUT_FORMATS = {"vtt", "srt", "both"}
 PROJECT_TYPES = {"with-script", "no-script", "subtitle-only", "format-only", "unknown"}
 PLATFORM_PROFILES = {"auto", "macos-mlx", "windows-ollama", "wsl-ollama", "generic-openai"}
-
-
-def now_utc() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
 def normalize_path(path: str | None) -> str:
@@ -28,15 +25,6 @@ def normalize_path(path: str | None) -> str:
 
 def config_path(project_root: Path) -> Path:
     return project_root / CONFIG_NAME
-
-
-def read_config(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def write_config(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def split_notes(values: list[str]) -> list[str]:

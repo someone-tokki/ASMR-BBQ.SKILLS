@@ -20,7 +20,22 @@ Skill 的入口文件是 [SKILL.md](SKILL.md)。目前的工作流是：
 2. 再读 `docs/task_routing.md` 和对应的工作流文档。
 3. 然后调用 `scripts/` 里的脚本完成流程。
 
-计划中的独立 CLI 入口写在 [docs/cli_design.md](docs/cli_design.md)。在它实现之前，直接按照 Skill 文档里的脚本流程执行。
+统一入口可直接使用，详细步骤见 [CLI 使用说明](docs/cli_design.md)。在仓库根目录运行，`WORK_DIR` 指向作品根目录。
+
+```bash
+python scripts/asmr_subtitle.py init "$WORK_DIR"
+python scripts/asmr_subtitle.py run "$WORK_DIR" --interactive
+python scripts/asmr_subtitle.py status "$WORK_DIR"
+```
+
+按确认单填写 `answers.template.json` 的副本，保存为 `answers.json`。提交后用 `resume` 执行下一步。
+
+```bash
+python scripts/asmr_subtitle.py run "$WORK_DIR" --interactive --answers "$WORK_DIR/subtitle_project/answers.json"
+python scripts/asmr_subtitle.py resume "$WORK_DIR"
+```
+
+`status` 只读。`run` 生成确认单或保存明确选择。`resume` 每次推进一个阶段，在待审核、需写入修订、交付和学习选择时停下。单项工具用法见[共享执行步骤](docs/workflow_common.md)。
 
 ## 输出结构
 
@@ -98,4 +113,14 @@ python scripts/manage_shared_corpus_review.py \
 - [docs/asmr_subtitle_workflow_no_script.md](docs/asmr_subtitle_workflow_no_script.md): 只有音频时的流程。
 - [docs/learning_library_guide.md](docs/learning_library_guide.md): 学习库和 shared corpus review 规则。
 - [docs/platform_compatibility.md](docs/platform_compatibility.md): 后端和平台规则。
-- [docs/cli_design.md](docs/cli_design.md): 规划中的一键 CLI 设计。
+- [docs/cli_design.md](docs/cli_design.md): 统一 CLI 用法与恢复流程。
+
+## 本地验证
+
+请用 Python 3.10 或更新版本，并在当前环境准备好 `scripts/requirements.txt` 中的依赖。在仓库根目录执行以下命令。
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+测试使用临时目录、模拟回复与合成音频。音频集成测试依赖 FFmpeg 和 ffprobe，缺少工具时对应测试会跳过。改造内容及测量方式见[三阶段计划与验收记录](docs/modernization_plan.md)。

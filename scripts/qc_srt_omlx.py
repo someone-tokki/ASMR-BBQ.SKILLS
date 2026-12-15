@@ -2,26 +2,26 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import time
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from tqdm import tqdm
 
 from preflight_gate import add_preflight_args, enforce_preflight
-from subtitle_io import format_srt_timestamp, parse_srt_text
+from resolve_chunk_profile import apply_limits
 from subtitle_chunking import (
-    Chunk,
     build_chunks_from_indexes,
     build_semantic_chunks,
+    Chunk,
     chunk_summary,
     item_chars,
     item_risk_score,
 )
-from translate_srt_omlx import extract_json_array, post_json
+from subtitle_io import checked_srt, format_srt_timestamp
+from track_scope import check_subtitles
+from translate_srt_omlx import extract_json_array, post_json, retry_response
+from workflow_io import digest, file_digest, now_utc, read_json, visible_files, write_json
 
 
 SYSTEM_PROMPT = """你是日译中 ASMR 字幕质检员。
@@ -31,7 +31,7 @@ SYSTEM_PROMPT = """你是日译中 ASMR 字幕质检员。
 只返回 JSON 数组，不要解释，不要 Markdown。
 """
 
-PROMPT_VERSION = "qc-v2-halo-tiered"
+PROMPT_VERSION = "qc-v3"
 DEEP_FLAGS = {
     "asr_uncertain",
     "adult_term",
@@ -44,8 +44,8 @@ DEEP_FLAGS = {
 
 
 def load_pairs(ja_path: Path, zh_path: Path) -> list[dict]:
-    ja_subs = parse_srt_text(ja_path.read_text(encoding="utf-8"))
-    zh_subs = parse_srt_text(zh_path.read_text(encoding="utf-8"))
+    ja_subs = checked_srt(ja_path)
+    zh_subs = checked_srt(zh_path)
     if len(ja_subs) != len(zh_subs):
         raise ValueError(f"count mismatch: {ja_path.name} {len(ja_subs)} != {zh_path.name} {len(zh_subs)}")
     pairs: list[dict] = []
@@ -120,20 +120,20 @@ def qc_chunk(
     data = post_json(url, api_key, payload, timeout)
     content = data["choices"][0]["message"].get("content", "")
     result = extract_json_array(content)
-    clean: list[dict] = []
-    valid_indexes = {item["i"] for item in items}
-    for item in result:
-        try:
-            index = int(item["i"])
-        except Exception:
-            continue
-        if index not in valid_indexes:
-            continue
-        problem = str(item.get("problem", "")).strip()
-        suggest = str(item.get("suggest", "")).strip()
-        if problem and suggest:
-            clean.append({"i": index, "problem": problem, "suggest": suggest, "qc_pass": qc_pass})
-    return clean
+    return checked_issues(result, [row["i"] for row in items], qc_pass)
+
+
+def checked_issues(rows, indexes, qc_pass):
+    if not isinstance(rows, list):
+        raise ValueError("Expected a QC issue array")
+    result = []
+    for row in rows:
+        if (not isinstance(row, dict) or type(row.get("i")) is not int or row["i"] not in indexes
+                or any(not isinstance(row.get(k), str) or not row[k].strip() for k in ("problem", "suggest"))):
+            raise ValueError("Malformed or out-of-scope QC issue")
+        result.append({"i": row["i"], "problem": row["problem"].strip(),
+                       "suggest": row["suggest"].strip(), "qc_pass": qc_pass})
+    return result
 
 
 def read_context(context: str, context_file: str) -> str:
@@ -144,20 +144,6 @@ def read_context(context: str, context_file: str) -> str:
         path = Path(context_file)
         parts.append(path.read_text(encoding="utf-8").strip())
     return "\n\n".join(part for part in parts if part).strip()
-
-
-def now_utc() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-
-
-def stable_hash(value: Any) -> str:
-    raw = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()
-
-
-def file_fingerprint(path: Path) -> dict[str, Any]:
-    stat = path.stat()
-    return {"path": path.as_posix(), "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
 
 
 def pair_risk_score(pair: dict[str, Any]) -> int:
@@ -206,7 +192,7 @@ def chunk_signature(
     settings: dict[str, Any],
     flags: dict[int, list[str]],
 ) -> str:
-    return stable_hash(
+    return digest(
         {
             "prompt_version": PROMPT_VERSION,
             "pass": pass_name,
@@ -227,24 +213,15 @@ def chunk_cache_path(chunk_dir: Path, *, pass_name: str, file_no: int, chunk_no:
     return chunk_dir / f"{pass_name}_file_{file_no:03d}_chunk_{chunk_no:04d}_{start_i}-{end_i}.json"
 
 
-def load_cached_chunk(path: Path, signature: str) -> list[dict[str, Any]] | None:
-    if not path.exists():
-        return None
+def load_cached_chunk(path, signature, indexes, qc_pass):
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        return None
-    if not isinstance(data, dict) or data.get("status") != "ok" or data.get("signature") != signature:
-        return None
-    issues = data.get("issues")
-    return issues if isinstance(issues, list) else None
-
-
-def write_json_atomic(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temp.replace(path)
+        cached = read_json(path)
+        if (cached["status"] == "ok" and cached["signature"] == signature
+                and cached["sha256"] == digest(cached["issues"])):
+            return checked_issues(cached["issues"], indexes, qc_pass)
+    except (ValueError, KeyError, OSError, TypeError):
+        pass
+    return None
 
 
 def default_chunk_dir(out: Path) -> Path:
@@ -304,18 +281,6 @@ def select_deep_index_groups(
     return groups
 
 
-def previous_groups(manifest: dict[str, Any], *, file_name: str, pass_name: str) -> list[list[int]]:
-    file_record = manifest.get("files", {}).get(file_name, {})
-    groups: list[list[int]] = []
-    for chunk in file_record.get("chunks", []):
-        if chunk.get("pass") != pass_name:
-            continue
-        indexes = chunk.get("target_indexes")
-        if isinstance(indexes, list) and indexes:
-            groups.append([int(index) for index in indexes])
-    return groups
-
-
 def build_qc_plan(
     pairs: list[dict[str, Any]],
     *,
@@ -326,29 +291,35 @@ def build_qc_plan(
     args: argparse.Namespace,
 ) -> list[tuple[str, list[Chunk]]]:
     def chunks_for(pass_name: str, source_pairs: list[dict[str, Any]], *, small: bool = False) -> list[Chunk]:
-        old_groups = previous_groups(previous_manifest, file_name=file_name, pass_name=pass_name) if args.reuse_chunk_boundaries else []
-        if old_groups:
-            reused = build_chunks_from_indexes(pairs, old_groups, halo=args.context_halo, reason="manifest_reuse")
-            if reused and sum(len(chunk.items) for chunk in reused) == sum(len(group) for group in old_groups):
-                return reused
+        # A partial, stale or hand-edited plan must never define full-pass coverage.
+        if not small and args.reuse_chunk_boundaries:
+            previous = previous_manifest.get("files", {}).get(file_name, {})
+            if previous.get("pairs_sha256") == digest(source_pairs):
+                groups = [c["target_indexes"] for c in previous["chunks"] if c["pass"] == pass_name]
+                if ([i for group in groups for i in group] == [row["i"] for row in source_pairs]
+                        and all(0 < len(group) <= args.max_chunk_size for group in groups)):
+                    chunks = build_chunks_from_indexes(source_pairs, groups, halo=args.context_halo)
+                    if all(sum(item_chars(item) for item in c.items) <= args.hard_chars for c in chunks):
+                        return chunks
         return build_chunks(
-            source_pairs,
-            mode=args.chunk_mode,
-            chunk_size=max(2, min(args.chunk_size, 8)) if small else args.chunk_size,
-            min_chunk_size=max(1, min(args.min_chunk_size, 2)) if small else args.min_chunk_size,
-            max_chunk_size=max(3, min(args.max_chunk_size, 10)) if small else args.max_chunk_size,
-            target_chars=min(args.target_chars, 420) if small else args.target_chars,
-            hard_chars=min(args.hard_chars, 650) if small else args.hard_chars,
-            halo=args.context_halo,
+            source_pairs, mode=args.chunk_mode, chunk_size=min(args.chunk_size, 8) if small else args.chunk_size,
+            min_chunk_size=min(args.min_chunk_size, 2) if small else args.min_chunk_size,
+            max_chunk_size=min(args.max_chunk_size, 10) if small else args.max_chunk_size,
+            target_chars=min(args.target_chars, getattr(args, "deep_target_chars", 420)) if small else args.target_chars,
+            hard_chars=min(args.hard_chars, getattr(args, "deep_hard_chars", 650)) if small else args.hard_chars,
+            halo=0 if small else args.context_halo,
         )
 
-    deep_groups = select_deep_index_groups(
-        pairs,
-        flags=flags,
-        neighbor_window=args.deep_neighbor_window,
-        max_group_size=max(3, min(args.max_chunk_size, 10)),
-    )
-    deep_chunks = build_chunks_from_indexes(pairs, deep_groups, halo=args.context_halo, reason="risk_window") if deep_groups else []
+    if args.deep_neighbor_window < 0 or args.max_chunk_size < 1:
+        raise ValueError("Invalid QC window")
+    deep_chunks = []
+    if qc_tier in {"deep", "two-pass"}:
+        groups = select_deep_index_groups(pairs, flags=flags, neighbor_window=args.deep_neighbor_window,
+                                          max_group_size=min(args.max_chunk_size, 10))
+        indexed = {row["i"]: row for row in pairs}
+        targets = [part.target_indexes for group in groups
+                   for part in chunks_for("deep", [indexed[i] for i in group], small=True)]
+        deep_chunks = build_chunks_from_indexes(pairs, targets, halo=args.context_halo, reason="risk_window")
     if qc_tier == "light":
         return [("light", chunks_for("light", pairs))]
     if qc_tier == "deep":
@@ -366,12 +337,12 @@ def main() -> int:
     parser.add_argument("--asr-dir", required=True)
     parser.add_argument("--zh-dir", required=True)
     parser.add_argument("--out", required=True)
-    parser.add_argument("--api-key", required=True)
-    parser.add_argument("--model", default="Qwen2.5-32B-Instruct-GGUF-Q4_K_M")
-    parser.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
+    parser.add_argument("--api-key")
+    parser.add_argument("--model")
+    parser.add_argument("--base-url")
     parser.add_argument("--chunk-size", type=int, default=18, help="Fixed chunk size, or target chunk size when --chunk-mode dynamic.")
     parser.add_argument("--chunk-mode", choices=["dynamic", "fixed"], default="dynamic")
-    parser.add_argument("--qc-tier", choices=["standard", "light", "deep", "two-pass"], default="two-pass")
+    parser.add_argument("--qc-tier", choices=["standard", "light", "deep", "two-pass"])
     parser.add_argument("--min-chunk-size", type=int, default=8)
     parser.add_argument("--max-chunk-size", type=int, default=32)
     parser.add_argument("--target-chars", type=int, default=1400)
@@ -386,6 +357,7 @@ def main() -> int:
     parser.add_argument("--force", action="store_true", help="Rerun all QC chunks even if cached chunks exist.")
     parser.add_argument("--plan-only", action="store_true", help="Build chunk manifest without calling the model.")
     parser.add_argument("--timeout", type=int, default=600)
+    parser.add_argument("--chunk-profile", help="JSON from resolve_chunk_profile.py")
     parser.add_argument("--model-class", default="", help="Optional model class hint, e.g. non_reasoning_instruct or reasoning.")
     parser.add_argument("--reasoning-token-budget", type=int, default=0, help="Minimum max_tokens budget for reasoning/hidden-thinking models. Prefer non-reasoning models for light/full QC.")
     parser.add_argument("--context", default="", help="Brief work-specific context and known ASR risks for QC.")
@@ -393,186 +365,92 @@ def main() -> int:
     add_preflight_args(parser)
     parser.set_defaults(resume=True)
     args = parser.parse_args()
-    enforce_preflight(args, "qc")
-
-    asr_dir = Path(args.asr_dir)
-    zh_dir = Path(args.zh_dir)
-    out = Path(args.out)
+    profile = enforce_preflight(args, "qc")
+    args.qc_tier = args.qc_tier or profile["stages"]["qc"].get("tier") or "two-pass"
+    limits = apply_limits(args, "qc")
+    args.deep_hard_chars = limits.get("deep_hard_chars", args.hard_chars)
+    args.deep_target_chars = limits.get("deep_target_chars", args.target_chars)
+    asr_dir, zh_dir, out = Path(args.asr_dir), Path(args.zh_dir), Path(args.out)
     chunk_dir = Path(args.chunk_dir) if args.chunk_dir else default_chunk_dir(out)
     flags_dir = Path(args.flags_dir) if args.flags_dir else zh_dir
-    manifest_path = chunk_dir / "manifest.json"
-    previous_manifest = {}
-    if manifest_path.exists():
-        try:
-            previous_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except Exception:
-            previous_manifest = {}
-    url = args.base_url.rstrip("/") + "/chat/completions"
     context = read_context(args.context, args.context_file)
-    signature_settings = {
-        "chunk_mode": args.chunk_mode,
-        "qc_tier": args.qc_tier,
-        "chunk_size": args.chunk_size,
-        "min_chunk_size": args.min_chunk_size,
-        "max_chunk_size": args.max_chunk_size,
-        "target_chars": args.target_chars,
-        "hard_chars": args.hard_chars,
-        "context_halo": args.context_halo,
-        "deep_neighbor_window": args.deep_neighbor_window,
-    }
-    report: dict[str, list[dict]] = {}
-    manifest: dict[str, Any] = {
-        "version": 2,
-        "updated_at": now_utc(),
-        "out": out.as_posix(),
-        "chunk_dir": chunk_dir.as_posix(),
-        "settings": {
-            "prompt_version": PROMPT_VERSION,
-            "qc_tier": args.qc_tier,
-            "chunk_mode": args.chunk_mode,
-            "chunk_size": args.chunk_size,
-            "min_chunk_size": args.min_chunk_size,
-            "max_chunk_size": args.max_chunk_size,
-            "target_chars": args.target_chars,
-            "hard_chars": args.hard_chars,
-            "context_halo": args.context_halo,
-            "deep_neighbor_window": args.deep_neighbor_window,
-            "reuse_chunk_boundaries": args.reuse_chunk_boundaries,
-            "model": args.model,
-            "base_url": args.base_url.rstrip("/"),
-            "resume": args.resume,
-            "force": args.force,
-            "plan_only": args.plan_only,
-        },
-        "files": {},
-    }
-
-    ja_files = sorted(asr_dir.glob("*.ja.asr.srt"))
-    with tqdm(total=len(ja_files), desc="qc files", unit="file", dynamic_ncols=True, position=0) as file_bar:
-        for file_no, ja_path in enumerate(ja_files, start=1):
-            zh_path = zh_dir / ja_path.name.replace(".ja.asr.srt", ".zh.srt")
-            pairs = load_pairs(ja_path, zh_path)
-            flags = load_translation_flags(flags_dir, zh_path)
-            issues: list[dict] = []
-            plan = build_qc_plan(
-                pairs,
-                qc_tier=args.qc_tier,
-                flags=flags,
-                previous_manifest=previous_manifest,
-                file_name=ja_path.name,
-                args=args,
-            )
-            total_chunks = sum(len(chunks) for _, chunks in plan)
-            manifest["files"][ja_path.name] = {
-                "ja": file_fingerprint(ja_path),
-                "zh": file_fingerprint(zh_path),
-                "translation_flags": {str(key): value for key, value in sorted(flags.items()) if value},
-                "chunks": [],
-            }
-            with tqdm(
-                total=total_chunks,
-                desc=ja_path.name,
-                unit="chunk",
-                dynamic_ncols=True,
-                position=1,
-                leave=False,
-            ) as chunk_bar:
-                for pass_name, chunks in plan:
-                    for chunk in chunks:
-                        chunk_no = int(chunk.chunk_no)
-                        start_i, end_i = chunk_range(chunk)
-                        signature = chunk_signature(
-                            chunk=chunk,
-                            context=context,
-                            model=args.model,
-                            base_url=args.base_url,
-                            pass_name=pass_name,
-                            settings=signature_settings,
-                            flags=flags,
-                        )
-                        cache_path = chunk_cache_path(
-                            chunk_dir,
-                            pass_name=pass_name,
-                            file_no=file_no,
-                            chunk_no=chunk_no,
-                            start_i=start_i,
-                            end_i=end_i,
-                        )
-                        chunk_record = {
-                            "pass": pass_name,
-                            "chunk_no": chunk_no,
-                            "cache_path": cache_path.as_posix(),
-                            "signature": signature,
-                            **chunk_summary(chunk),
-                        }
-                        if args.plan_only:
-                            chunk_record["status"] = "planned"
-                            manifest["files"][ja_path.name]["chunks"].append(chunk_record)
-                            chunk_bar.update(1)
-                            continue
-                        cached = None if args.force or not args.resume else load_cached_chunk(cache_path, signature)
-                        if cached is not None:
-                            issues.extend(cached)
-                            chunk_record["status"] = "cached"
-                            chunk_record["issue_count"] = len(cached)
-                            manifest["files"][ja_path.name]["chunks"].append(chunk_record)
-                            write_json_atomic(manifest_path, manifest)
-                            chunk_bar.update(1)
-                            continue
-                        last_error: Exception | None = None
-                        for attempt in range(1, 4):
-                            try:
-                                chunk_issues = qc_chunk(
-                                    chunk.items,
-                                    chunk.context_before,
-                                    chunk.context_after,
-                                    url=url,
-                                    api_key=args.api_key,
-                                    model=args.model,
-                                    timeout=args.timeout,
-                                    context=context,
-                                    qc_pass=pass_name,
-                                    reasoning_token_budget=args.reasoning_token_budget,
-                                )
-                                issues.extend(chunk_issues)
-                                write_json_atomic(
-                                    cache_path,
-                                    {
-                                        "status": "ok",
-                                        "file": ja_path.name,
-                                        "pass": pass_name,
-                                        "chunk_no": chunk_no,
-                                        "signature": signature,
-                                        "summary": chunk_summary(chunk),
-                                        "issues": chunk_issues,
-                                        "updated_at": now_utc(),
-                                    },
-                                )
-                                chunk_record["status"] = "ok"
-                                chunk_record["issue_count"] = len(chunk_issues)
-                                manifest["files"][ja_path.name]["chunks"].append(chunk_record)
-                                write_json_atomic(manifest_path, manifest)
-                                break
-                            except Exception as exc:
-                                last_error = exc
-                                chunk_bar.write(f"RETRY {attempt} failed for {ja_path.name} {pass_name} {start_i}-{end_i}: {exc}")
-                                time.sleep(1.5 * attempt)
-                        else:
-                            chunk_record["status"] = "error"
-                            chunk_record["error"] = str(last_error)
-                            manifest["files"][ja_path.name]["chunks"].append(chunk_record)
-                            write_json_atomic(manifest_path, manifest)
-                            raise RuntimeError(f"failed {ja_path.name} {pass_name} {start_i}-{end_i}") from last_error
-                        chunk_bar.update(1)
-            report[ja_path.name] = issues
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            write_json_atomic(manifest_path, manifest)
-            file_bar.update(1)
+    settings = {k: getattr(args, k) for k in (
+        "model", "base_url", "chunk_mode", "qc_tier", "chunk_size", "min_chunk_size", "max_chunk_size",
+        "target_chars", "hard_chars", "context_halo", "deep_neighbor_window", "deep_hard_chars",
+        "deep_target_chars", "reasoning_token_budget")}
+    settings["prompt"] = digest(SYSTEM_PROMPT)
+    ja_files = visible_files(asr_dir, "*.ja.asr.srt")
+    zh_files = visible_files(zh_dir, "*.zh.srt")
+    if not ja_files or {p.name.removesuffix(".ja.asr.srt") for p in ja_files} != {
+            p.name.removesuffix(".zh.srt") for p in zh_files}:
+        raise SystemExit("QC requires non-empty, matching JA and ZH directories")
+    check_subtitles(profile, ja_files)
+    check_subtitles(profile, zh_files, ".zh.srt")
+    manifest = {"version": 3, "settings": settings, "files": {}, "status": "planned"}
+    previous = {}
+    plan_path = chunk_dir / "plan.json"
+    if args.reuse_chunk_boundaries and plan_path.exists():
+        try:
+            saved = read_json(plan_path)
+            if saved["settings"] == settings and saved["plan_sha256"] == digest(saved["files"]):
+                previous = saved
+        except (ValueError, KeyError, TypeError, OSError):
+            pass
+    jobs, report, fingerprints = [], {}, {}
+    for file_no, ja in enumerate(ja_files, 1):
+        zh = zh_dir / (ja.name.removesuffix(".ja.asr.srt") + ".zh.srt")
+        fingerprints[ja], fingerprints[zh] = file_digest(ja), file_digest(zh)
+        pairs = load_pairs(ja, zh)
+        flags = load_translation_flags(flags_dir, zh)
+        plan = build_qc_plan(pairs, qc_tier=args.qc_tier, flags=flags, previous_manifest=previous, file_name=ja.name, args=args)
+        if args.qc_tier != "deep" and [i for c in plan[0][1] for i in c.target_indexes] != [p["i"] for p in pairs]:
+            raise ValueError("Incomplete full QC coverage")
+        report[ja.name] = []
+        records = []
+        manifest["files"][ja.name] = {"chunks": records, "ja_sha256": fingerprints[ja], "zh_sha256": fingerprints[zh],
+                                      "count": len(pairs), "pairs_sha256": digest(pairs)}
+        for phase, chunks in plan:
+            for chunk in chunks:
+                sig = chunk_signature(chunk=chunk, context=context, model=args.model, base_url=args.base_url,
+                                      pass_name=phase, settings=settings, flags=flags)
+                first, last = chunk_range(chunk)
+                path = chunk_cache_path(chunk_dir, pass_name=phase, file_no=file_no, chunk_no=chunk.chunk_no,
+                                        start_i=first, end_i=last)
+                record = {**chunk_summary(chunk), "pass": phase, "signature": sig, "status": "planned",
+                          "cache_path": str(path), "chunk_no": chunk.chunk_no}
+                records.append(record)
+                jobs.append((ja.name, chunk, record, path))
+    manifest["plan_sha256"] = digest(manifest["files"])
+    write_json(plan_path, manifest)
     if args.plan_only:
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        write_json_atomic(manifest_path, manifest)
+        print(chunk_dir / "plan.json")
+        return 0
+    if not jobs:
+        raise SystemExit("No QC targets for this tier. A deep-only run cannot certify full coverage.")
+    marker = Path(str(out) + ".status.json")
+    write_json(marker, {"status": "running"})
+    for name, chunk, record, cache in tqdm(jobs, unit="chunk"):
+        sig, phase = record["signature"], record["pass"]
+        issues = load_cached_chunk(cache, sig, chunk.target_indexes, phase) if args.resume and not args.force else None
+        if issues is None:
+            issues = retry_response(lambda: qc_chunk(
+                chunk.items, chunk.context_before, chunk.context_after, url=args.base_url + "/chat/completions",
+                api_key=args.api_key, model=args.model, timeout=args.timeout, context=context, qc_pass=phase,
+                reasoning_token_budget=args.reasoning_token_budget))
+            issues = checked_issues(issues, chunk.target_indexes, phase)
+            write_json(cache, {"status": "ok", "signature": sig, "issues": issues, "sha256": digest(issues)})
+            record["status"] = "ok"
+        else:
+            record["status"] = "cached"
+        record["issue_count"] = len(issues)
+        report[name].extend(issues)
+    if any(file_digest(path) != value for path, value in fingerprints.items()):
+        raise SystemExit("Subtitles changed during QC")
+    manifest.update(status="complete", updated_at=now_utc())
+    write_json(chunk_dir / "manifest.json", manifest)
+    write_json(out, report)
+    write_json(marker, {"status": "complete", "profile_sha256": profile.get("profile_sha256"), "sha256": file_digest(out), "tier": args.qc_tier,
+                        "inputs": {p.name: value for p, value in fingerprints.items()}})
     print(out)
     return 0
 

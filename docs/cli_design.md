@@ -1,121 +1,65 @@
-# CLI Design
+# 字幕工作流 CLI
 
-This document defines the planned `asmr-subtitle` command-line entry point. The CLI is an orchestrator over existing scripts; it must not replace the Skill's decision rules or duplicate lower-level logic.
+在仓库根目录使用 Python 3.10 或更新版本。依赖清单为 `scripts/requirements.txt`。`WORK_DIR` 指向作品目录，默认工作区为 `$WORK_DIR/subtitle_project`，成品目录为 `$WORK_DIR/subtitles`。已有自定义工作区或多个独立 ASR 目录的工程可继续使用[独立脚本流程](workflow_common.md)。
 
-## Boundary
-
-```text
-SKILL.md = agent decision policy
-scripts/asmr_subtitle.py = stable workflow entry point
-scripts/*.py = individual tools
-docs/*.md = operating rules and user-facing guidance
-```
-
-The CLI should make normal work easy. The Skill remains responsible for deciding when to ask the user, when to stop, when to switch route, and when to treat model output as unsafe.
-
-## Commands
-
-Planned commands:
+## 发现与确认
 
 ```bash
-python scripts/asmr_subtitle.py init <work_dir>
-python scripts/asmr_subtitle.py status <work_dir>
-python scripts/asmr_subtitle.py run <work_dir> --interactive
-python scripts/asmr_subtitle.py resume <work_dir>
+python scripts/asmr_subtitle.py init "$WORK_DIR"
+python scripts/asmr_subtitle.py run "$WORK_DIR" --interactive
+python scripts/asmr_subtitle.py status "$WORK_DIR" --plan
 ```
 
-### `init`
+`init` 保留已有项目配置，记录学习库路径，不创建用户级学习库。`run` 读取音频目录、可用字幕、音源对应关系及离线环境检查，打印一份开工确认单。此时不会向端点发送请求。`status` 只读取项目，`next` 指明下一步。离线环境报告无法证明模型已就绪。
 
-Creates or refreshes project scaffolding.
+复制 `subtitle_project/answers.template.json` 为 `subtitle_project/answers.json`，保留校验值，按实际选择填写以下字段。
 
-Expected behavior:
+| 字段 | 填写方式 |
+| --- | --- |
+| `scope` | `all`、`selected_dirs` 或 `selected_files`。后两种分别填写 `selected_audio_dirs` 或 `selected_audio_files` 数组，使用音频扫描报告里的相对路径。`.` 仅选择根目录直属文件 |
+| `quality_mode` | `draft`、`standard`、`premium` 或 `polish`。只有 draft 可以关闭 QC |
+| `stages.asr` | 复用选 `reuse_existing`。新转写填写 `python-whisper`、`mlx_whisper` 或 `local-asr-api` 及模型。API 须指定确认的 `base_url` |
+| `stages.translate` 和 `stages.qc` | 分别填写 `backend`、`model`、`base_url`。MCP 用 `backend=mcp` 和 `tool`。draft 停用 QC 填 `off` |
+| `output_format` | `vtt`、`srt` 或 `both` |
+| `wav_only_strategy` | 新转写有纯 WAV 轨道时填写 `original_wav` 或 `mp3_cache` |
+| `confirmed` | 仅在本人明确确认选择后改成 JSON 布尔值 `true` |
 
-1. Run `scripts/resolve_project_context.py <work_dir> --mkdir --json`.
-2. Create `$PROJECT_ROOT/project_config.json` if missing.
-3. Resolve learning paths with `scripts/resolve_learning_paths.py "$PROJECT_ROOT"`.
-4. Report `SOURCE_PROJECT_DIR`, `PROJECT_ROOT`, and `FINAL_SUBTITLE_DIR`.
-
-### `status`
-
-Reads project state without changing subtitles.
-
-Expected inputs:
-
-- `$PROJECT_ROOT/project_config.json`
-- `$PROJECT_ROOT/run_profile.json`
-- ASR outputs
-- translation outputs
-- validation/risk/readability/QC reports
-- export report
-- `$PROJECT_ROOT/learning/work_record.md`
-
-Expected output:
-
-```text
-project: RJxxxx
-scope: confirmed / missing
-asr: complete / missing / partial
-translation: complete / missing / partial
-validation: clean / warnings / errors / missing
-qc: complete / missing
-export: complete / missing
-learning: work record exists / shared review pending / skipped
-next action: ...
-```
-
-### `run --interactive`
-
-Runs the standard guided path.
-
-The first implementation should stop after preparing/confirming preflight choices if required. It should not silently launch expensive model calls without explicit scope and model confirmation.
-
-Expected sequence:
-
-```text
-resolve_project_context
-scan_audio_scope
-preflight confirmation
-prepare_run_profile
-check_environment
-resolve_asr_route
-then call the selected workflow steps
-```
-
-### `resume`
-
-Reads current state and runs the next safe step when unambiguous. If state is ambiguous, it should print the blocking condition and suggested command instead of guessing.
-
-## Shared Corpus Review
-
-The CLI must not automatically promote project findings into the shared corpus.
-
-At finalization it should ask whether anything still needs correction and whether the user wants to organize the learning library now. If the user chooses learning-library organization, it should ask for one of:
-
-```text
-agent-assisted
-user-review
-skip
-```
-
-Then it should call:
+确认单、配置和运行日志留在本机。不要在 JSON、命令行或版本库保存密钥。请在进程环境中按需设置 `ASR_API_KEY`、`TRANSLATE_API_KEY`、`QC_API_KEY`。CLI 不自动切换到未经确认的服务器。
 
 ```bash
-python scripts/manage_shared_corpus_review.py "$PROJECT_ROOT" --choice <choice>
+python scripts/asmr_subtitle.py run "$WORK_DIR" --interactive --answers "$WORK_DIR/subtitle_project/answers.json"
+python scripts/asmr_subtitle.py resume "$WORK_DIR"
 ```
 
-After the current project review choice is handled, it should list the review queue and surface the pending count. If the buffer is non-empty, the user can choose to process it immediately or defer it. Only later, after explicit approval of individual items, may an agent update the shared user learning library. The CLI or agent can list the queue and apply approved items with:
+提交答案只保存确认记录。每次 `resume` 执行当前可安全推进的一个阶段。已有确认需要修改时按[确认说明](preflight_confirmation.md)重新生成，保留原工作稿。旧项目缺少逐轨映射时先重新确认再用统一入口。
+
+`status --plan` 可逐轨核对确认的音源、复用依据、工作稿、交付目标及缺失文件。若已有工作稿缺少来源记录，先人工核对再执行 `resume --accept-existing-translation`。修改已导入文件后需要再次确认。
+
+## 恢复与审核
+
+- ASR 按确认清单分配文件名。同名轨道会加稳定后缀。默认整轨处理。长音频可在 ASR 步骤执行下列命令，中断后用相同参数恢复。
 
 ```bash
-python scripts/manage_shared_corpus_review.py --list-queue --json-out "$PROJECT_ROOT/learning/review_queue_status.json"
-python scripts/manage_shared_corpus_review.py --apply-approved --packet "$PROJECT_ROOT/learning/shared_corpus_review.json"
+python scripts/asmr_subtitle.py resume "$WORK_DIR" --segment-sec 900 --overlap-sec 8
 ```
 
-The apply step only migrates candidates whose structured JSON decision is `approve`; all other items remain pending or rejected.
+分段需要 FFmpeg 和可读取的音频时长。每个成功片段单独落盘，重叠区按时间中点分配字幕。建议复听边界，尤其是连续低声、重复台词和长停顿。分段参数变化会产生新缓存。仅有文本且缺少时间戳的响应无法交付。
 
-## Non-Goals For First Version
+- 翻译前和质检前，HTTP 路线检查模型可用性。MCP 路线停在人工调用步骤，按已确认的工具生成对应字幕或全量 `qc_report.json`。检查该报告来源及覆盖范围后可运行 `resume --accept-mcp-report`。
+- 结构、风险和可读性检查之后执行模型 QC。`review` 将报告整理为 `qc_review_items.json`。每项只编辑决定、理由、替换文本及证据字段，保留原编号、字幕、时间和上下文。已完成的审核需单独归档才能开启新一轮。
+- `apply` 默认预演。检查 `qc_dry_run.json` 后显式写入。`defer` 留在 `qc_manual_review.json`。修改后的文件须重新通过检查。
+- 核对风险与可读性报告、台本及人工复听队列后，在 `export` 步骤确认交付。导出会回读成品并检查轨道、格式和内容。交付目录旁的隐藏导出记录用于防止同名覆盖，应保留在本机。
 
-- No web UI.
-- No full automatic speaker diarization.
-- No automatic shared corpus promotion.
-- No hidden fallback to the agent's own model for translation or QC.
-- No broad refactor of existing workflow scripts.
+```bash
+python scripts/asmr_subtitle.py resume "$WORK_DIR" --apply
+python scripts/asmr_subtitle.py resume "$WORK_DIR" --finalize
+```
+
+## 学习整理
+
+确认没有待修正项后，按用户选择运行一次 `resume --learning`。`skip` 只写项目记录，`agent-assisted` 或 `user-review` 生成候选审核包。任何选项都不会自动批准长期规则。另见[学习库指南](learning_library_guide.md)。
+
+```bash
+python scripts/asmr_subtitle.py resume "$WORK_DIR" --learning skip
+python scripts/manage_shared_corpus_review.py --list-queue
+```

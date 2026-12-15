@@ -4,9 +4,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from workflow_io import now_utc, write_json
 
 
 USER_FILES = {
@@ -31,10 +32,6 @@ WORK_FILES = {
 }
 
 
-def now_utc() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-
-
 def default_user_learning_dir() -> Path:
     value = os.environ.get("ASMR_SUBTITLE_LEARNING_DIR")
     if value:
@@ -52,11 +49,6 @@ def builtin_reference_dir() -> Path:
 
 def work_record_dir(project_root: Path) -> Path:
     return project_root / "learning"
-
-
-def write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def ensure_file(path: Path, title: str) -> None:
@@ -80,7 +72,7 @@ def build_report(project_root: Path, *, user_learning_dir: Path | None = None, c
                 "work_index": "ASMR Work Learning Index",
                 "review_queue": "Shared Corpus Review Queue",
                 "review_queue_json": "[]",
-                "risk_patterns": "[]",
+                "risk_patterns": '{"version": 1, "patterns": []}',
             }.get(key, key)
             path = user_dir / rel
             if key in {"risk_patterns", "review_queue_json"}:
