@@ -72,7 +72,7 @@
 
 常用质量模式：
 
-- `draft`：速度优先，适合先出粗稿。
+- `draft` 适合先出粗稿。默认保留两轮 QC，只有在确认单中明确关闭才跳过模型质检。
 - `standard`：日常默认，dynamic chunk + two-pass QC。
 - `premium`：更慢，更小 chunk，更强 QC。
 - `polish`：复用已有 ASR/翻译，只做后续精修。

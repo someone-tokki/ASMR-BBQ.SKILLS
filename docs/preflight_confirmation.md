@@ -219,11 +219,11 @@ python scripts/prepare_model_stage.py "$PROJECT_ROOT" translate --previous-stage
 
 | mode | chunk preset | QC tier | 适用 |
 | --- | --- | --- | --- |
-| draft | turbo | off | 先出粗稿 |
+| draft | turbo | two-pass | 先出粗稿，可明确停用 QC |
 | standard | fast | two-pass | 日常默认 |
 | premium | safe | two-pass | 精品精修 |
 | polish | safe | two-pass | 复用已有 ASR/翻译继续精修 |
 
-`draft` 可以跳过完整模型 QC 和学习库更新，但仍必须保持 SRT 结构、编号、时间轴、覆盖率等质量底线。正式交付建议使用 `standard` 或 `premium`。
+`draft` 只有在用户明确选择 `qc.backend=off` 时才跳过模型 QC。此时清空模型、工具和地址。用命令行时传 `--qc-backend off`。草稿允许跳过长期学习整理，但仍必须保持 SRT 结构、编号、时间轴、覆盖率等质量底线。正式交付建议使用 `standard` 或 `premium`。
 
 如果本轮进入学习库更新，先按 `docs/learning_library_guide.md` 解析学习路径：项目记录写入 `$PROJECT_ROOT/learning/work_record.md`；收尾时若用户选择整理学习库，可复用经验先进入 shared corpus review，只有明确 approve 的条目才迁移到用户长期学习库 `${ASMR_SUBTITLE_LEARNING_DIR:-~/ASMR-Subtitle-Translator/learning}/`。普通作品流程不要直接写已安装 Skill 包内的 `references/` 或 `data/subtitle_risk_patterns.json`。

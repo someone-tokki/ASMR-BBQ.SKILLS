@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from subtitle_io import format_srt_timestamp, parse_srt_text
-from workflow_io import write_json
+from workflow_io import file_digest, write_json
 
 
 @dataclass
@@ -450,6 +450,7 @@ def main() -> int:
         run_ffmpeg_pcm(audio_path, pcm_path)
         raw_frames, duration = read_pcm_frames(pcm_path, frame_seconds=args.frame_seconds)
 
+    asr_signature = file_digest(main_asr) if main_asr else None
     intervals = asr_intervals(main_asr)
     frames, stats = classify_frames(
         raw_frames,
@@ -462,6 +463,7 @@ def main() -> int:
     data = {
         "version": 1,
         "audio": audio_path.as_posix(),
+        "main_asr_sha256": asr_signature,
         "main_asr": main_asr.as_posix() if main_asr else "",
         "duration_seconds": round(duration, 3),
         "policy": {

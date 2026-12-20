@@ -6,10 +6,11 @@ import re
 import subprocess
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from html.parser import HTMLParser
 from pathlib import Path
 
-from subtitle_io import parse_srt_text, Subtitle
-from workflow_io import visible_files
+from subtitle_io import checked_srt, Subtitle
+from workflow_io import file_digest, visible_files, write_json, write_text_atomic
 
 
 @dataclass
@@ -48,8 +49,47 @@ def extract_pdf_pages(pdf: Path) -> list[str]:
     return [clean_pdf_page(page) for page in out.removesuffix("\f").split("\f")]
 
 
+class ScriptText(HTMLParser):
+    """Extract visible text offline, without loading external resources."""
+    def __init__(self):
+        super().__init__()
+        self.hidden = 0
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"script", "style", "head", "template"}:
+            self.hidden += 1
+        elif not self.hidden and tag in {"br", "p", "div", "li", "tr"}:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in {"script", "style", "head", "template"}:
+            self.hidden = max(0, self.hidden - 1)
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def script_blocks(path):
+    suffix = path.suffix.lower()
+    if suffix == ".pdf":
+        return extract_pdf_pages(path), "page"
+    if suffix not in {".txt", ".html", ".htm", ".md"}:
+        raise ValueError("Expected a PDF, UTF-8 text, Markdown or HTML script")
+    text = path.read_text(encoding="utf-8-sig")
+    html = suffix in {".html", ".htm"}
+    if html:
+        parser = ScriptText()
+        parser.feed(text)
+        parser.close()
+        text = "".join(parser.parts)
+    lines = text.splitlines()
+    return ["\n".join(lines[i:i+40]) for i in range(0, len(lines), 40)], "visible_line" if html else "line"
+
+
 def read_srt_text(path: Path) -> tuple[str, list[Subtitle]]:
-    subs = parse_srt_text(path.read_text(encoding="utf-8"))
+    subs = checked_srt(path)
     return "\n".join(sub.content for sub in subs), subs
 
 
@@ -72,7 +112,7 @@ def best_page_window(asr_norm: str, pages: list[str], *, max_window: int = 12) -
     return best
 
 
-def suspicious_segments(subs: list[Subtitle], script_norm: str, limit: int = 12) -> list[tuple[int, str, float]]:
+def suspicious_segments(subs: list[Subtitle], script_norm: str, limit: int | None = None) -> list[tuple[int, str, float]]:
     suspicious: list[tuple[int, str, float]] = []
     for sub in subs:
         text_norm = normalize(sub.content)
@@ -94,51 +134,78 @@ def suspicious_segments(subs: list[Subtitle], script_norm: str, limit: int = 12)
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--pdf", required=True)
+    parser.add_argument("--script", "--pdf", dest="script", required=True)
+    parser.add_argument("--json-out", type=Path, help="Defaults to the Markdown report stem with .json")
+    parser.add_argument("--skip-track", action="append", default=[], help="Stem without corresponding script")
     parser.add_argument("--asr-dir", required=True)
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
 
-    pdf = Path(args.pdf)
+    source = Path(args.script)
     asr_dir = Path(args.asr_dir)
     out = Path(args.out)
 
-    pages = extract_pdf_pages(pdf)
+    signature = file_digest(source)
+    pages, unit = script_blocks(source)
+    if not any(normalize(page) for page in pages):
+        raise ValueError("No readable script text")
+    output = args.json_out or out.with_suffix(".json")
+    if len({path.resolve() for path in (source, out, output)}) != 3:
+        raise ValueError("Choose separate input, Markdown and JSON paths")
+    report = {"version": 1, "source_sha256": signature, "unit": unit, "tracks": {}}
     rows: list[str] = [
-        f"# {pdf.stem} ASR 与台本比对",
+        f"# {source.stem} ASR 与台本比对",
         "",
-        f"- PDF pages parsed: {len(pages)}",
+        f"- Script blocks parsed: {len(pages)}",
         "- Similarity is fuzzy text similarity after removing punctuation/spaces/numbers.",
         "",
-        "| Track | Best PDF pages | Similarity | ASR segments | Notes |",
+        "| Track | Source range | Similarity | ASR segments | Notes |",
         "|---|---:|---:|---:|---|",
     ]
 
     detail_sections: list[str] = []
     for srt_path in visible_files(asr_dir, "*.ja.asr.srt"):
+        stem = srt_path.name.removesuffix(".ja.asr.srt")
+        sha = file_digest(srt_path)
+        if stem in args.skip_track:
+            report["tracks"][stem] = {"ja_sha256": sha, "status": "not_applicable"}
+            continue
         text, subs = read_srt_text(srt_path)
         asr_norm = normalize(text)
         match = best_page_window(asr_norm, pages)
         script_norm = normalize(match.script_text)
         suspicious = suspicious_segments(subs, script_norm)
+        if file_digest(srt_path) != sha:
+            raise ValueError("ASR changed during script comparison")
+        start, end = match.start_page, match.end_page
+        if unit != "page":
+            start, end = (start - 1) * 40 + 1, (end - 1) * 40 + len(pages[end - 1].split("\n"))
+        by_index = {cue.index: cue for cue in subs}
+        report["tracks"][stem] = {
+            "ja_sha256": sha, "source_range": [start, end], "similarity": round(match.ratio, 4),
+            "status": "compared", "candidates": [
+                {"index": i, "start": by_index[i].start.total_seconds(), "end": by_index[i].end.total_seconds(),
+                 "score": round(score, 4), "reason": "script_mismatch"} for i, _, score in suspicious]}
         note = "good" if match.ratio >= 0.58 else "needs review"
         rows.append(
-            f"| `{srt_path.stem}` | {match.start_page}-{match.end_page} | {match.ratio:.3f} | {len(subs)} | {note}; suspicious={len(suspicious)} |"
+            f"| `{srt_path.stem}` | {unit} {start}-{end} | {match.ratio:.3f} | {len(subs)} | {note}; suspicious={len(suspicious)} |"
         )
         detail_sections.append(f"## {srt_path.stem}\n")
-        detail_sections.append(f"- Best pages: {match.start_page}-{match.end_page}\n")
+        detail_sections.append(f"- Best range: {unit} {start}-{end}\n")
         detail_sections.append(f"- Similarity: {match.ratio:.3f}\n")
         if suspicious:
             detail_sections.append("- Low-confidence ASR segments:\n")
-            for index, content, score in suspicious:
+            for index, content, score in suspicious[:12]:
                 clipped = content[:90] + ("..." if len(content) > 90 else "")
                 detail_sections.append(f"  - #{index} score={score:.2f}: `{clipped}`\n")
         else:
             detail_sections.append("- Low-confidence ASR segments: none in sampled threshold.\n")
         detail_sections.append("\n")
 
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text("\n".join(rows) + "\n\n" + "".join(detail_sections), encoding="utf-8")
+    if file_digest(source) != signature:
+        raise ValueError("Script changed during comparison")
+    write_text_atomic(out, "\n".join(rows) + "\n\n" + "".join(detail_sections))
+    write_json(output, report)
     print(out)
     return 0
 

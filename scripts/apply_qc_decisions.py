@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import shutil
 import sys
 from dataclasses import asdict, dataclass
@@ -11,7 +10,7 @@ from typing import Any
 
 from subtitle_io import checked_srt, compose_srt_text, format_srt_timestamp, Subtitle
 from validate_qc_closure import normalize_decision, text
-from workflow_io import digest, file_digest, read_json, write_text_atomic
+from workflow_io import digest, file_digest, read_json, write_text_atomic, writer_lock, text_digest, write_json, visible_files
 
 
 @dataclass
@@ -97,6 +96,8 @@ def apply_items(
     apply: bool,
     allow_stale: bool,
     backup_dir: Path | None,
+    changes: dict | None = None,
+    expected: dict | None = None,
 ) -> tuple[list[ApplyResult], int]:
     by_path = {}
     results = []
@@ -178,8 +179,15 @@ def apply_items(
             results.extend(result_for(item, status="error", message="Change scope exceeded accepted QC targets.", before=before_by_index.get(subtitle.index, ""), after=subtitle.content) for item, subtitle, _ in planned)
             failure_count += len(planned)
             continue
-        if apply and planned:
-            pending[path] = (original_hash, compose_srt_text(subtitles))
+        if planned:
+            content = compose_srt_text(subtitles)
+            if expected is not None and (expected.get(path.name, {}).get("after") != text_digest(content)
+                                         or expected[path.name]["before"] != original_hash):
+                raise ValueError("Change does not match the preview")
+            if changes is not None:
+                changes[path.name] = {"before": original_hash, "after": text_digest(content)}
+            if apply:
+                pending[path] = (original_hash, content)
         for item, subtitle, new_text in planned:
             results.append(result_for(item, status="applied" if apply else "would_apply", before=before_by_index[subtitle.index], after=new_text))
 
@@ -198,7 +206,9 @@ def apply_items(
                 backup = directory / f"{path.name}.{checksum[:12]}.bak"
             if not backup.exists():
                 shutil.copy2(path, backup)
-        for path, (_, content) in pending.items():
+        for path, (checksum, content) in pending.items():
+            if path.is_symlink() or file_digest(path) != checksum:
+                raise ValueError("Subtitle changed during apply")
             write_text_atomic(path, content)
     return results, failure_count
 
@@ -223,26 +233,41 @@ def main() -> int:
     parser.add_argument("--json-out", help="Write apply report JSON.")
     args = parser.parse_args()
 
-    raw = read_json(Path(args.review_items))
-    if not isinstance(raw, list) or not all(isinstance(row, dict) for row in raw):
-        raise SystemExit("review_items must be a JSON array.")
-    items = raw
-    try:
-        closure_allowances = load_closure_allowances(Path(args.closure_report))
-    except ValueError as exc:
-        raise SystemExit(str(exc))
+    directory = Path(args.zh_dir).resolve()
+    with writer_lock(directory / ".qc.lock"):
+        return execute(args, directory)
+
+
+def execute(args, directory):
+    review, closure = Path(args.review_items), Path(args.closure_report)
+    items = read_json(review)
+    if not isinstance(items, list) or not all(isinstance(row, dict) for row in items):
+        raise SystemExit("review_items must be a JSON array of objects.")
+    allowances = load_closure_allowances(closure)
+    receipt = closure.with_suffix(".preview.json")
+    binding = digest([str(directory), file_digest(review), file_digest(closure), args.allow_stale])
+    hashes = {p.name: file_digest(p) for p in visible_files(directory, "*.zh.srt")}
+    changes = {}
+    expected = None
+    if args.apply:
+        preview = read_json(receipt) if receipt.exists() else {}
+        if preview.get("binding") != binding:
+            raise SystemExit("Missing or changed preview. Run the dry run and review it again.")
+        expected = preview["changes"]
+        if set(hashes) != set(preview["inputs"]):
+            raise SystemExit("Track set changed since preview")
+        for name, checksum in hashes.items():
+            if checksum not in {preview["inputs"][name], expected.get(name, {}).get("after")}:
+                raise SystemExit("Subtitle changed since preview")
     results, failure_count = apply_items(
-        items,
-        zh_dir=Path(args.zh_dir),
-        closure_allowances=closure_allowances,
-        apply=args.apply,
-        allow_stale=args.allow_stale,
-        backup_dir=Path(args.backup_dir) if args.backup_dir else None,
-    )
+        items, zh_dir=directory, closure_allowances=allowances, apply=args.apply,
+        allow_stale=args.allow_stale, backup_dir=Path(args.backup_dir) if args.backup_dir else None,
+        changes=changes, expected=expected)
+    rows = [asdict(result) for result in results]
     if args.json_out:
-        out = Path(args.json_out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps([asdict(result) for result in results], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        write_json(Path(args.json_out), rows)
+    if not args.apply and not failure_count:
+        write_json(receipt, {"binding": binding, "inputs": hashes, "changes": changes, "preview": digest(rows)})
     print_summary(results, apply=args.apply)
     return 1 if failure_count else 0
 

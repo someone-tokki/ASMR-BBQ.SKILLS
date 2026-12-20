@@ -43,6 +43,8 @@ python scripts/detect_channel_activity.py \
   --json-out "$PROJECT_ROOT/channel_recovery/$TRACK_STEM/channel_activity_candidates.json"
 ```
 
+保留上面的标准输出位置。统一流程会按日文字幕摘要核对报告，将 `high`、`medium` 候选的时间、声道和相邻句写入 `listening_review.json`。有重叠字幕时送入风险深检，无字幕时只提示复听。旧版缺少摘要的报告需重新生成。
+
 报告中的 `high` 候选可以考虑进入补漏准备；`medium` / `low` 或带 `needs_user_disambiguation` 的候选必须先提醒用户或抽听甄别。
 
 如需让检测脚本直接准备高置信候选 clip：

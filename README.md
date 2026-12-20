@@ -35,7 +35,18 @@ python scripts/asmr_subtitle.py run "$WORK_DIR" --interactive --answers "$WORK_D
 python scripts/asmr_subtitle.py resume "$WORK_DIR"
 ```
 
-`status` 只读。`run` 生成确认单或保存明确选择。`resume` 每次推进一个阶段，在待审核、需写入修订、交付和学习选择时停下。单项工具用法见[共享执行步骤](docs/workflow_common.md)。
+默认每次 `resume` 推进一个阶段。如需连续完成已确认的自动步骤，用 `resume "$WORK_DIR" --until-review`。遇到审核、应用修订、交付或学习选择时会停下。`status` 只读，`status "$WORK_DIR" --fast` 省略原始音频的内容校验。单项工具用法见[共享执行步骤](docs/workflow_common.md)。
+
+## 自动检索记忆
+
+翻译和 QC 逐块查询日文、中文及上下文。同一条规则优先使用本作设定，其次是个人长期库，最后是包内基础库。个人库仍保存在使用者目录，升级 Skill 不会覆盖它。通过本机回环地址运行时可使用三层提示，远程 HTTP 只附加内置提示。MCP 仍需手工交接。
+
+```bash
+python scripts/asmr_subtitle.py memory status "$WORK_DIR"
+python scripts/asmr_subtitle.py memory search "$WORK_DIR" --track "01" --query "お兄ちゃん"
+```
+
+[学习库指南](docs/learning_library_guide.md)说明了规则格式、检索范围、批准、导入导出和可选索引。遇到台本差异或疑似漏听时，先看 `subtitle_project/listening_review.json`，再决定是否修改。
 
 ## 输出结构
 
@@ -97,12 +108,12 @@ python scripts/manage_shared_corpus_review.py \
   --json-out "$PROJECT_ROOT/learning/review_queue_status.json"
 ```
 
-只迁移已 approve 的候选：
+从待审队列取出对应的 `packet_json` 路径，设为 `PACKET_JSON`。以下命令只迁移已明确批准的候选。
 
 ```bash
 python scripts/manage_shared_corpus_review.py \
   --apply-approved \
-  --packet "$PROJECT_ROOT/learning/shared_corpus_review.json"
+  --packet "$PACKET_JSON"
 ```
 
 ## 文档
@@ -121,6 +132,9 @@ python scripts/manage_shared_corpus_review.py \
 
 ```bash
 python -m unittest discover -s tests -v
+python tools/build_skill.py
 ```
+
+构建结果在 `dist/asmr-subtitle-translator.zip`，内含版本和文件摘要。构建只读取白名单文件。可用 `python tools/build_skill.py --verify "$SKILL_DIR"` 对照已解压的安装目录。核对过程只读，既有安装不会被自动替换。
 
 测试使用临时目录、模拟回复与合成音频。音频集成测试依赖 FFmpeg 和 ffprobe，缺少工具时对应测试会跳过。改造内容及测量方式见[三阶段计划与验收记录](docs/modernization_plan.md)。

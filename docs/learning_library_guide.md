@@ -8,7 +8,48 @@
 
 - Skill 内置基础库：`references/` 和 `data/subtitle_risk_patterns.json`。这是包内默认规则，只读，不作为长期个人记忆。
 - 用户长期学习库：`${ASMR_SUBTITLE_LEARNING_DIR:-~/ASMR-Subtitle-Translator/learning}/`。这里保存跨作品可复用的确认经验，默认放在用户家目录下，方便同一台机器上其他安装了本 Skill 的 agent 共用；它不应被 Git pull 或重新安装 Skill 覆盖。
-- 单作品工作记录：`$PROJECT_ROOT/learning/`。这里只保存这一个作品的回收记录、候选和中转草稿，作品结束后可以随项目一起归档或移走。
+- 单作品工作记录放在 `$PROJECT_ROOT/learning/`。本作称呼、角色设定和临时例外可以放在这层，随作品归档。
+
+## 自动检索哪些内容
+
+HTTP 翻译与 QC 在构建每个分块时自动检索。翻译使用日文目标和邻句，QC 同时使用日中对照。关键词先做 Unicode NFKC 和大小写归一化，再按连续文本匹配。遇到同类型、同关键词的多个选项，依次采用**作品、个人、内置**。同层优先采用指定轨道的规则，然后采用后写的同键规则。没有关键词的短风格提示适用于所有块。每块最多 10 条，按键、值与固定开销合计 800 字符筛选。分块清单的 `memory_ids` 记录命中编号。检索结果变动时重新计算相关块的缓存签名。旧版项目如果没有检索或覆盖记录，首次使用新版可能需要重新校验。已手改的稿件会停在来源确认步骤。
+
+- 内置层读取包内 `references/terms.md`、`style.md` 和 `risk-notes.md` 中的可识别规则。
+- 用户和本作可使用各自学习目录下的同名 `references/` 文件。它们是已审核规则区。建议术语和易错提示每行写作 `原词 → 译法或提醒`。也支持术语二级标题下的“推荐译法”。风格可写简短规则。私人记录、待审内容和长篇证据应放在这些文件之外。
+- 需要明确状态或限定轨道时，使用学习目录下的 `memory.json`。只读取 `status=confirmed`。以下例子保存在 `$PROJECT_ROOT/learning/memory.json`，轨道名对应确认单的 `stem`。去掉 `track` 即对本作所有轨道生效。
+
+```json
+{
+  "version": 1,
+  "rules": [
+    {"kind": "term", "key": "お兄ちゃん", "value": "哥哥", "track": "01", "status": "confirmed"},
+    {"kind": "style", "value": "安抚时使用轻柔短句", "status": "confirmed"},
+    {"kind": "risk", "key": "先生", "value": "先核对人物关系，可能是老师或医生", "status": "confirmed"}
+  ]
+}
+```
+
+个人和作品提示只自动发往确认的本机回环 HTTP 地址。远程 HTTP 只附加内置提示。MCP 仍由人工交接。回环地址指连接目标，本机代理自身可能继续转发请求，使用前需核对服务配置。工作日志、待审包、`pending.md`、队列和台本正文都不参与自动提示。翻译、质检仍会向已确认的服务提交相应字幕片段。规则只作参考，不能直接批准修订。
+
+## 本机查看、索引和迁移
+
+`WORK_DIR` 是作品根目录，`PROJECT_ROOT` 通常是其下的 `subtitle_project`。只读查询不会创建学习库。搜索展示本机三层规则，实际发送的范围再按端点限制。
+
+```bash
+python scripts/asmr_subtitle.py memory status "$WORK_DIR"
+python scripts/asmr_subtitle.py memory search "$WORK_DIR" --query "お兄ちゃん" --track "01"
+python scripts/asmr_subtitle.py memory review "$WORK_DIR"
+python scripts/asmr_subtitle.py memory rebuild-index "$WORK_DIR"
+```
+
+可选 SQLite 索引位于用户学习库的 `memory_index.sqlite3`。它只缓存用户层已解析的规则。原文件变化、索引损坏或缺失时直接读原文件，必要时再执行重建。个人库位置由 `ASMR_SUBTITLE_LEARNING_DIR` 决定，命令之间需保持一致。索引和导出文件含个人规则，留在本机。
+
+```bash
+python scripts/asmr_subtitle.py memory export "$WORK_DIR" --file "$EXCHANGE_JSON"
+python scripts/asmr_subtitle.py memory import "$WORK_DIR" --file "$EXCHANGE_JSON"
+```
+
+导出到新文件，只包含已解析且未限定轨道的个人术语、风格和易错提示。正则、项目资料、日志和队列不在交换范围内。导入时在目标环境执行第二条命令。它生成 `learning/imported/` 下的待审包并入队。逐条复核，确认依据并获准后设置 `evidence_level=confirmed` 和 `decision=approve`，再按下文的审核流程写入。重复导入同一文件保留已有决定。
 
 ## 什么时候更新
 
@@ -31,7 +72,7 @@
 
 | 经验类型 | 写入位置 | 例子 |
 | --- | --- | --- |
-| 只对本作品成立 | `$PROJECT_ROOT/learning/work_record.md` | 本作姐姐角色固定称呼男主为“你这孩子” |
+| 只对本作品成立 | `$PROJECT_ROOT/learning/memory.json` 用于检索，`work_record.md` 记载依据 | 本作姐姐角色固定称呼男主为“你这孩子” |
 | 可复用风格 | 用户长期库 `references/style.md` | 长段亲吻声可压缩为可读提示，不逐音节刷屏 |
 | 稳定术语 | 用户长期库 `references/terms.md` | `オナサポ` 译为“自慰辅助/自慰陪伴”，不混同 `フェラ` |
 | 人读易错说明 | 用户长期库 `references/risk-notes.md` | `そうろう` 易被 ASR 识别成 `僧侶/騒動` |
@@ -94,7 +135,7 @@
 - `user-review`：agent 只把本项目候选加入 review 队列，用户之后自行审核和迁移。
 - `skip`：本次只保留 `$PROJECT_ROOT/learning/work_record.md`，不进入 shared corpus review。
 
-review packet 默认写入：
+统一流程会按交付摘要保存 `shared_corpus_review_<摘要>.json` 及同名 Markdown。以 `learning_choice.json` 的 `packet_json_path` 或队列的 `packet_json` 为准，将此路径设为 `PACKET_JSON`。没有交付摘要的旧项目仍使用以下名称。
 
 ```text
 $PROJECT_ROOT/learning/shared_corpus_review.md
@@ -140,7 +181,7 @@ python scripts/manage_shared_corpus_review.py \
 # 用户或 agent 审核 shared_corpus_review.json，把候选 decision 改为 approve/reject/pending 后，再迁移 approve 项
 python scripts/manage_shared_corpus_review.py \
   --apply-approved \
-  --packet "$PROJECT_ROOT/learning/shared_corpus_review.json"
+  --packet "$PACKET_JSON"
 ```
 
 `shared_corpus_review.json` 中每个 candidate 至少要包含：
@@ -268,8 +309,8 @@ python scripts/manage_shared_corpus_review.py \
 3. 写入 `$PROJECT_ROOT/learning/work_record.md`，确保本作品有记录。
 4. 收尾时询问用户是否还有要修正的地方，以及是否现在整理学习库；如果还有修正需求，先完成修正和受影响检查。
 5. 用户选择整理学习库后，询问选择 `agent-assisted`、`user-review` 或 `skip`；未选择时默认保持项目级，不晋升 shared corpus。
-6. 从 confirmed 经验中提炼可复用候选，按用户选择写入 `$PROJECT_ROOT/learning/shared_corpus_review.md` 和 `shared_corpus_review.json`，并加入用户长期库的 `review_queue/index.json`；`skip` 时只记录跳过理由。
-7. 只有用户明确 approve 的条目，才用 `scripts/manage_shared_corpus_review.py --apply-approved --packet "$PROJECT_ROOT/learning/shared_corpus_review.json"` 写入用户长期库的 `style.md`、`terms.md`、`risk-notes.md` 或 `subtitle_risk_patterns.local.json`。
+6. 从 confirmed 经验中提炼可复用候选，按用户选择写入对应交付版本的审核包，并加入用户长期库的 `review_queue/index.json`；`skip` 时只记录跳过理由。
+7. 只有用户明确 approve 的条目，才用 `scripts/manage_shared_corpus_review.py --apply-approved --packet "$PACKET_JSON"` 写入用户长期库的 `style.md`、`terms.md`、`risk-notes.md` 或 `subtitle_risk_patterns.local.json`。
 8. 把证据不足的内容写入 work record、项目 pending，或在 review packet 中保持 `decision=pending`。
 9. 运行 `scripts/manage_shared_corpus_review.py --list-queue --json-out "$PROJECT_ROOT/learning/review_queue_status.json"` 检查 review 缓冲区；如果还有 pending packet，询问用户是否现在处理。
 10. 做一次学习自检，确认没有把未证实内容写成全局规则。

@@ -66,6 +66,7 @@ def add_asr_args(parser, *, batch=False) -> None:
         parser.add_argument("--audio-dir", dest="input", required=True)
     else:
         parser.add_argument("input")
+    parser.add_argument("--additional-input", action="append", default=[], help="Another explicitly selected audio file")
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--model")
     parser.add_argument("--language", default="ja")
@@ -102,7 +103,12 @@ def run_transcription(args, backend, transcribe) -> int:
     manifest = read_json(manifest_path) if manifest_path.exists() else {"version": 2, "entries": {}}
     jobs = []
     names = set()
-    for audio in collect_audio(Path(args.input), args.glob, args.recursive):
+    inputs = collect_audio(Path(args.input), args.glob, args.recursive)
+    for extra in args.additional_input:
+        if not Path(extra).is_file() or not collect_audio(Path(extra)):
+            raise SystemExit("Additional ASR inputs must be audio files")
+        inputs.append(Path(extra))
+    for audio in inputs:
         audio = audio.resolve()
         stems = authorize_audio(profile, audio, out)
         if not stems or names.intersection(stems):
@@ -124,6 +130,7 @@ def run_transcription(args, backend, transcribe) -> int:
         if audio.is_relative_to(Path(profile["_preflight_profile_root"]) / "asr_prepared"):
             source_hash = read_json(audio.parent / "segments.json")["source_sha256"]
         key = digest([2, audio_hash, source_hash, backend, options])
+        output_key = digest([key, "join-v2"]) if args.segment_sec else key
         result = None
         for stem in stems:
             raw, srt = output_paths(audio, out, stem)
@@ -132,7 +139,7 @@ def run_transcription(args, backend, transcribe) -> int:
             intact = bool(old_hash and previous.get("srt_sha256") == old_hash)
             if srt.exists() and srt.stat().st_size and not intact and not args.overwrite_edited:
                 raise SystemExit(f"Edited or unverified ASR. Use --overwrite-edited to back up and replace: {srt}")
-            if args.resume and not args.force and previous.get("signature") == key:
+            if args.resume and not args.force and previous.get("signature") == output_key:
                 if intact and srt_is_complete(srt):
                     print(f"SKIP_EXISTING {srt}")
                     continue
@@ -153,7 +160,9 @@ def run_transcription(args, backend, transcribe) -> int:
             write_json(raw, result)
             write_text_atomic(srt, text)
             manifest["entries"][str(srt)] = {
-                "audio": {"path": str(audio), "sha256": audio_hash}, "signature": key, "backend": backend,
+                "audio": {"path": str(audio), "sha256": audio_hash}, "signature": output_key, "backend": backend,
+                "segment_sec": args.segment_sec, "overlap_sec": args.overlap_sec,
+                "join_version": 2, "join_review": result.get("join_review", []),
                 "source_sha256": source_hash, "model": args.model, "base_url": getattr(args, "base_url", ""), "status": "success",
                 "json_path": str(raw), "srt_path": str(srt), "json_sha256": file_digest(raw),
                 "srt_sha256": file_digest(srt), "updated_at": now_utc(),

@@ -87,6 +87,14 @@ def load_profile(project_root: Path) -> dict[str, Any]:
 def merge_project_config(profile: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
     models = config.get("models", {}) if isinstance(config.get("models"), dict) else {}
     stages = profile.setdefault("stages", {})
+    for name in ("translate", "qc"):
+        settings = stages.setdefault(name, {})
+        old = tuple(settings.get(key, "") for key in ("model", "backend", "base_url"))
+        new = tuple(models.get(name + "_" + key) or
+                    (models.get("translate_base_url") if name == "qc" and key == "base_url" else "")
+                    or value for key, value in zip(("model", "backend", "base_url"), old))
+        if old != new:
+            settings.update(model_class="unknown", behavior_probe_required=True)
     if models.get("asr_backend"):
         stages.setdefault("asr", {})["backend"] = models.get("asr_backend")
     if models.get("asr_base_url"):
@@ -129,6 +137,10 @@ def merge_run_profile(profile: dict[str, Any], run_profile: dict[str, Any]) -> d
         if not source:
             continue
         stage_data = target.setdefault(stage_name, {})
+        if (stage_name != "asr" and any(source.get(key, stage_data.get(key)) != stage_data.get(key)
+                                       for key in ("model", "backend", "base_url", "interface"))
+                and not source.get("model_class")):
+            stage_data.update(model_class="unknown", behavior_probe_required=True)
         for key in ("backend", "base_url", "model", "tool", "tier", "reuse_existing", "model_class"):
             if key in source:
                 stage_data[key] = source[key]

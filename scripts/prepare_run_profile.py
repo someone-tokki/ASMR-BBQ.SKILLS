@@ -11,6 +11,7 @@ from check_preflight import CONFIRMATION_SOURCES, PREFLIGHT_MARKER, REQUIRED_CON
 from manage_model_profile import DEFAULT_PROFILE
 from track_scope import freeze_tracks, signature
 from workflow_io import now_utc, write_json
+from workflow_policy import resolve_qc_tier
 
 
 PROFILE_NAME = "run_profile.json"
@@ -21,10 +22,10 @@ QC_TIERS = {"off", "light", "standard", "deep", "two-pass"}
 
 WAV_ONLY_ASR_STRATEGIES = {"not_applicable", "mp3_cache", "original_wav"}
 MODE_DEFAULTS = {
-    "draft": {"chunk_preset": "turbo", "qc_tier": "off", "learning_loop": False},
-    "standard": {"chunk_preset": "fast", "qc_tier": "two-pass", "learning_loop": True},
-    "premium": {"chunk_preset": "safe", "qc_tier": "two-pass", "learning_loop": True},
-    "polish": {"chunk_preset": "safe", "qc_tier": "two-pass", "learning_loop": True},
+    "draft": {"chunk_preset": "turbo", "learning_loop": False},
+    "standard": {"chunk_preset": "fast", "learning_loop": True},
+    "premium": {"chunk_preset": "safe", "learning_loop": True},
+    "polish": {"chunk_preset": "safe", "learning_loop": True},
 }
 
 
@@ -75,7 +76,10 @@ def missing_fields(profile: dict[str, Any], root: Path | None = None) -> list[st
 def build_profile(args: argparse.Namespace, existing: dict[str, Any] | None = None) -> dict[str, Any]:
     created_at = existing.get("created_at") if existing else now_utc()
     mode_defaults = MODE_DEFAULTS[args.quality_mode]
-    qc_tier = args.qc_tier or mode_defaults["qc_tier"]
+    try:
+        qc_tier = resolve_qc_tier(args.quality_mode, args.qc_backend, args.qc_tier)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     chunk_preset = args.chunk_preset or mode_defaults["chunk_preset"]
     profile: dict[str, Any] = {
         "version": 2,
@@ -121,7 +125,8 @@ def build_profile(args: argparse.Namespace, existing: dict[str, Any] | None = No
                 reuse_existing=args.reuse_existing_asr,
             ),
             "translate": stage(args.translate_backend, args.translate_base_url, args.translate_model),
-            "qc": stage(args.qc_backend, args.qc_base_url, args.qc_model, tier=qc_tier),
+            "qc": (stage("off", "", "", tier="off") if qc_tier == "off" else
+                   stage(args.qc_backend, args.qc_base_url, args.qc_model, tier=qc_tier)),
         },
         "notes": split_values(args.note),
     }

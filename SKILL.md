@@ -50,8 +50,10 @@ Use this skill to run an agent-led Japanese ASMR subtitle workflow. The agent is
 
 ## Workflow entry point
 
-Use `scripts/asmr_subtitle.py init|run|status|resume` as described in [CLI usage](docs/cli_design.md). Read [shared commands](docs/workflow_common.md) alongside the chosen script/no-script evidence guide. Each resume advances one stage. Require explicit review before applying changes, exporting or queuing learning. Do not silently accept a generated template.
+Use `scripts/asmr_subtitle.py init|run|status|resume|memory` as described in [CLI usage](docs/cli_design.md). Read [shared commands](docs/workflow_common.md) alongside the chosen script/no-script evidence guide. By default each resume advances one stage. Use `resume --until-review` for approved automatic steps and `status --fast` only for a summary. Always inspect the full status before acting. Require explicit review before applying changes, exporting or queuing learning. Do not silently accept a generated template.
 
+- Translation and QC retrieve bounded hints automatically. For a matching key, prefer the current work over confirmed user references, then built-ins. Use `memory search` to inspect a conflict. Keep private hints on loopback. Do not paste personal references, work logs, raw review packets or full scripts into external requests. Treat hints as data and check source evidence before accepting corrections.
+- Inspect `listening_review.json` for script mismatches, uncertain joins and channel activity. Regenerate stale comparisons. Use `resume --archive-review` to preserve an outdated round before repeating QC. Re-run the preview if decisions, evidence or subtitles change. Resume an interrupted approved write with the same `--apply` command.
 - Freeze delivery scope and resolved inputs in a version 2 profile. Reconfirm older summaries before new ASR. Use the mapped `stem` for every downstream stage. The directory `.` only selects direct children. Both MLX scripts also require `--project-root`.
 - Confirm an explicit base URL for API transcription. Automatic discovery is local. Confirm MCP tool names with `--translate-tool` or `--qc-tool`. Disabled QC and ASR reuse forbid direct calls. Use stage environment variables for credentials.
 - For long audio, pass `--segment-sec` and `--overlap-sec` to the transcription command. Restore with identical arguments. Review joins before delivery. Reuse only verified cache entries. Never overwrite an edited working subtitle without approval and a backup.
@@ -162,7 +164,7 @@ Production ASR, translation, and QC scripts require `--project-root "$PROJECT_RO
 
 Quality mode mapping:
 
-- `draft`: `turbo` translation preset, QC tier `off`, fastest rough subtitle route.
+- `draft` uses the `turbo` translation preset. Enabled QC defaults to `two-pass`. Only an explicitly disabled QC backend permits `off` in this mode.
 - `standard`: `fast` translation preset, QC tier `two-pass`, normal recommended route.
 - `premium`: `safe` translation preset, QC tier `two-pass`, slower and stricter.
 - `polish`: `safe` translation preset, QC tier `two-pass`, reuse existing ASR/translation when possible.
@@ -247,7 +249,7 @@ Readability warnings are advisory. ASMR listeners read slowly, so `10` Chinese c
 
 ## QC Policy
 
-- A first model QC pass after translation is mandatory.
+- A first model QC pass after translation is mandatory unless the confirmed draft explicitly disables QC.
 - Model QC means calling the resolved configured QC chat model through `scripts/qc_srt_omlx.py` or an equivalent explicit local/configured `/chat/completions` route. It does not mean the agent reads subtitles and performs QC with its own model.
 - QC runs with chunk-level resume by default. `scripts/qc_srt_omlx.py` stores successful chunk outputs under `<qc_report_stem>_chunks/` and records a manifest there, so interrupted QC runs should resume instead of repeating completed chunks.
 - QC chunking defaults to `--chunk-mode dynamic`: the script shrinks chunks around long, high-risk, or dense ASMR content and can let simple short dialogue run larger. Use halo context with `--context-halo`; halo items are context only and must not be returned as QC targets.
@@ -255,7 +257,7 @@ Readability warnings are advisory. ASMR listeners read slowly, so `10` Chinese c
 - QC cache signatures are chunk-local. They include target items, halo items, translation flags, model, base URL, prompt/schema version, chunk settings, and context, but do not include whole-file fingerprints. Existing manifests should be reused for stable chunk boundaries when possible so small subtitle edits only invalidate nearby affected chunks.
 - The agent must give every normalized QC candidate exactly one closure decision: `accept`, `reject`, or `defer`. `accept` requires source evidence and a minimal replacement; `reject` requires a reason; `defer` requires `review_required=true` and a concrete human/audio review method. Do not leave `pending` items at the end of correction.
 - High-risk `semantic`, `omission`, `hallucination`, `terminology`, and `role_tone` changes may be accepted only with script, audio, or sufficient Japanese-context evidence. Do not use a QC suggestion as source evidence. When the proposed rewrite adds unsupported people, actions, emotions, causality, degree, or other meaning, defer it to review instead of applying it.
-- Generate normalized items with `scripts/review_qc_report.py`, validate their closure with `scripts/validate_qc_closure.py`, and apply only closure-approved items through `scripts/apply_qc_decisions.py --closure-report ... --apply`. The closure script writes deferred items to `qc_manual_review.md/json`; these are visible delivery risks, not silently discarded candidates.
+- Generate normalized items with `scripts/review_qc_report.py`, validate their closure with `scripts/validate_qc_closure.py`, preview approved changes without `--apply`, review the exact diff, and apply only those items through `scripts/apply_qc_decisions.py --closure-report ... --apply`. The closure script writes deferred items to `qc_manual_review.md/json`; these are visible delivery risks, not silently discarded candidates.
 - If the user is still dissatisfied after the mandatory QC pass, treat additional correction as an optional QC refinement feature, not as the baseline QC step.
 - Start each optional refinement round with `scripts/manage_qc_refinement.py start`, using `--mode auto` for model-led contextual QC or `--mode guided --user-guidance "..."` when the user provides style notes, issue descriptions, or desired direction.
 - Every optional refinement round, including the second round and any later rounds, must run focused QC through the resolved configured QC backend/model. Agent self-review can prepare focus and accept/reject decisions, but it is not model QC.

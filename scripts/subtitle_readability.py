@@ -21,6 +21,15 @@ class WarningItem:
     threshold: float | int | str | None = None
 
 
+THRESHOLDS = {
+    "max_cps": 10.0,
+    "max_chars": 42,
+    "max_line_chars": 24,
+    "max_lines": 2,
+    "short_chars": 4,
+    "short_gap": 0.35,
+    "short_run": 4,
+}
 SUPPORTED_SUFFIXES = {".srt", ".vtt"}
 PUNCTUATION_RE = re.compile(r"[\s，。！？、,.!?…~～\-—「」『』“”\"'（）()\[\]【】：:；;♡♪]+")
 REPEATED_CHAR_RE = re.compile(r"(.)\1{5,}")
@@ -187,13 +196,13 @@ def print_report(warnings: list[WarningItem]) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Check ASMR subtitle readability without modifying subtitle files.")
     parser.add_argument("paths", nargs="+", help="SRT/VTT files or directories to check.")
-    parser.add_argument("--max-cps", type=float, default=10.0, help="Warning threshold for Chinese characters per second.")
-    parser.add_argument("--max-chars", type=int, default=42, help="Warning threshold for readable characters per subtitle.")
-    parser.add_argument("--max-line-chars", type=int, default=24, help="Warning threshold for readable characters per line.")
-    parser.add_argument("--max-lines", type=int, default=2, help="Warning threshold for lines per subtitle.")
-    parser.add_argument("--short-chars", type=int, default=4, help="Subtitle length considered very short for fragmentation checks.")
-    parser.add_argument("--short-gap", type=float, default=0.35, help="Maximum gap between very short subtitles for fragmentation checks.")
-    parser.add_argument("--short-run", type=int, default=4, help="Number of close very short subtitles that triggers fragmentation warning.")
+    parser.add_argument("--max-cps", type=float, default=THRESHOLDS["max_cps"], help="Warning threshold for Chinese characters per second.")
+    parser.add_argument("--max-chars", type=int, default=THRESHOLDS["max_chars"], help="Warning threshold for readable characters per subtitle.")
+    parser.add_argument("--max-line-chars", type=int, default=THRESHOLDS["max_line_chars"], help="Warning threshold for readable characters per line.")
+    parser.add_argument("--max-lines", type=int, default=THRESHOLDS["max_lines"], help="Warning threshold for lines per subtitle.")
+    parser.add_argument("--short-chars", type=int, default=THRESHOLDS["short_chars"], help="Subtitle length considered very short for fragmentation checks.")
+    parser.add_argument("--short-gap", type=float, default=THRESHOLDS["short_gap"], help="Maximum gap between very short subtitles for fragmentation checks.")
+    parser.add_argument("--short-run", type=int, default=THRESHOLDS["short_run"], help="Number of close very short subtitles that triggers fragmentation warning.")
     parser.add_argument("--json-out", help="Write a JSON report to this path.")
     parser.add_argument("--fail-on-warnings", action="store_true", help="Return exit code 1 when warnings are present.")
     args = parser.parse_args()

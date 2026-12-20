@@ -8,8 +8,12 @@ from typing import Any
 
 from tqdm import tqdm
 
+from subtitle_prompts import QC_PROMPT as SYSTEM_PROMPT, QC_VERSION as PROMPT_VERSION
 from preflight_gate import add_preflight_args, enforce_preflight
 from resolve_chunk_profile import apply_limits
+from subtitle_memory import memory_for, hint_prompt
+from qc_evidence import listening_report
+from workflow_policy import qc_dependencies, qc_risk_indexes, rules_for_scan
 from subtitle_chunking import (
     build_chunks_from_indexes,
     build_semantic_chunks,
@@ -20,20 +24,13 @@ from subtitle_chunking import (
 )
 from subtitle_io import checked_srt, format_srt_timestamp
 from track_scope import check_subtitles
-from translate_srt_omlx import extract_json_array, post_json, retry_response
+from chat_provider import extract_json_array, post_json, retry_response
 from workflow_io import digest, file_digest, now_utc, read_json, visible_files, write_json
 
 
-SYSTEM_PROMPT = """你是日译中 ASMR 字幕质检员。
-只标出明显问题：错译、ASR 误识别导致中文荒唐、残留日文/英文音译、不符合上下文、中文不自然或逻辑不通。
-不要挑细小风格问题，不要改写可接受的句子。
-你的输出只是候选建议，不会直接自动修改字幕；请只报告有明确证据的问题。
-只返回 JSON 数组，不要解释，不要 Markdown。
-"""
-
-PROMPT_VERSION = "qc-v3"
 DEEP_FLAGS = {
     "asr_uncertain",
+    "risk_match",
     "adult_term",
     "speaker_ambiguous",
     "pronoun_ambiguous",
@@ -76,6 +73,7 @@ def qc_chunk(
     context: str,
     qc_pass: str,
     reasoning_token_budget: int,
+    hints=(),
 ) -> list[dict]:
     context_line = f"本作上下文：{context}\n" if context else ""
     pass_line = (
@@ -97,7 +95,7 @@ def qc_chunk(
     payload = {
         "model": model,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": SYSTEM_PROMPT + hint_prompt(hints)},
             {
                 "role": "user",
                 "content": (
@@ -366,7 +364,15 @@ def main() -> int:
     parser.set_defaults(resume=True)
     args = parser.parse_args()
     profile = enforce_preflight(args, "qc")
+    root = Path(args.project_root)
+    memory = memory_for(root, profile["stages"]["qc"])
+    patterns = rules_for_scan()
     args.qc_tier = args.qc_tier or profile["stages"]["qc"].get("tier") or "two-pass"
+    if Path(args.out).resolve() == (root / "qc_report.json").resolve():
+        if args.qc_tier != profile["stages"]["qc"].get("tier", "two-pass") or args.qc_tier == "deep":
+            raise SystemExit("Main QC report must match the confirmed full tier. Use a separate output for focused QC.")
+        if args.chunk_dir and Path(args.chunk_dir).resolve() != (root / "qc_report_chunks").resolve():
+            raise SystemExit("Keep the main QC manifest beside the main report")
     limits = apply_limits(args, "qc")
     args.deep_hard_chars = limits.get("deep_hard_chars", args.hard_chars)
     args.deep_target_chars = limits.get("deep_target_chars", args.target_chars)
@@ -397,29 +403,43 @@ def main() -> int:
         except (ValueError, KeyError, TypeError, OSError):
             pass
     jobs, report, fingerprints = [], {}, {}
+    listening = listening_report(root, ja_files)
+    dependency = qc_dependencies(root, profile, ja_files, zh_files, memory=memory,
+                                 flags_dir=flags_dir, patterns=patterns, listening=listening)
     for file_no, ja in enumerate(ja_files, 1):
         zh = zh_dir / (ja.name.removesuffix(".ja.asr.srt") + ".zh.srt")
         fingerprints[ja], fingerprints[zh] = file_digest(ja), file_digest(zh)
         pairs = load_pairs(ja, zh)
         flags = load_translation_flags(flags_dir, zh)
+        track = ja.name.removesuffix(".ja.asr.srt")
+        for index in qc_risk_indexes(pairs, patterns, memory, track, listening):
+            flags.setdefault(index, []).append("risk_match")
         plan = build_qc_plan(pairs, qc_tier=args.qc_tier, flags=flags, previous_manifest=previous, file_name=ja.name, args=args)
         if args.qc_tier != "deep" and [i for c in plan[0][1] for i in c.target_indexes] != [p["i"] for p in pairs]:
             raise ValueError("Incomplete full QC coverage")
+        targeted = [i for phase, chunks in plan if phase == "deep" for c in chunks for i in c.target_indexes]
+        if args.qc_tier in {"deep", "two-pass"}:
+            expected = select_deep_index_groups(pairs, flags=flags, neighbor_window=args.deep_neighbor_window,
+                                                max_group_size=min(args.max_chunk_size, 10))
+            if targeted != [i for group in expected for i in group]:
+                raise ValueError("Incomplete risk QC coverage")
         report[ja.name] = []
         records = []
         manifest["files"][ja.name] = {"chunks": records, "ja_sha256": fingerprints[ja], "zh_sha256": fingerprints[zh],
-                                      "count": len(pairs), "pairs_sha256": digest(pairs)}
+                                      "count": len(pairs), "pairs_sha256": digest(pairs), "deep_indexes": targeted}
         for phase, chunks in plan:
             for chunk in chunks:
+                hints = memory.chunk([*chunk.context_before, *chunk.items, *chunk.context_after],
+                                     ja.name.removesuffix(".ja.asr.srt"))
                 sig = chunk_signature(chunk=chunk, context=context, model=args.model, base_url=args.base_url,
-                                      pass_name=phase, settings=settings, flags=flags)
+                                      pass_name=phase, settings={**settings, "memory": digest(hint_prompt(hints))}, flags=flags)
                 first, last = chunk_range(chunk)
                 path = chunk_cache_path(chunk_dir, pass_name=phase, file_no=file_no, chunk_no=chunk.chunk_no,
                                         start_i=first, end_i=last)
-                record = {**chunk_summary(chunk), "pass": phase, "signature": sig, "status": "planned",
+                record = {**chunk_summary(chunk), "memory_ids": [h["id"] for h in hints], "pass": phase, "signature": sig, "status": "planned",
                           "cache_path": str(path), "chunk_no": chunk.chunk_no}
                 records.append(record)
-                jobs.append((ja.name, chunk, record, path))
+                jobs.append((ja.name, chunk, record, path, hints))
     manifest["plan_sha256"] = digest(manifest["files"])
     write_json(plan_path, manifest)
     if args.plan_only:
@@ -429,14 +449,14 @@ def main() -> int:
         raise SystemExit("No QC targets for this tier. A deep-only run cannot certify full coverage.")
     marker = Path(str(out) + ".status.json")
     write_json(marker, {"status": "running"})
-    for name, chunk, record, cache in tqdm(jobs, unit="chunk"):
+    for name, chunk, record, cache, hints in tqdm(jobs, unit="chunk"):
         sig, phase = record["signature"], record["pass"]
         issues = load_cached_chunk(cache, sig, chunk.target_indexes, phase) if args.resume and not args.force else None
         if issues is None:
             issues = retry_response(lambda: qc_chunk(
                 chunk.items, chunk.context_before, chunk.context_after, url=args.base_url + "/chat/completions",
                 api_key=args.api_key, model=args.model, timeout=args.timeout, context=context, qc_pass=phase,
-                reasoning_token_budget=args.reasoning_token_budget))
+                reasoning_token_budget=args.reasoning_token_budget, hints=hints))
             issues = checked_issues(issues, chunk.target_indexes, phase)
             write_json(cache, {"status": "ok", "signature": sig, "issues": issues, "sha256": digest(issues)})
             record["status"] = "ok"
@@ -446,10 +466,13 @@ def main() -> int:
         report[name].extend(issues)
     if any(file_digest(path) != value for path, value in fingerprints.items()):
         raise SystemExit("Subtitles changed during QC")
+    if dependency != qc_dependencies(root, profile, ja_files, zh_files, flags_dir=flags_dir):
+        raise SystemExit("QC evidence changed during the run")
     manifest.update(status="complete", updated_at=now_utc())
     write_json(chunk_dir / "manifest.json", manifest)
     write_json(out, report)
     write_json(marker, {"status": "complete", "profile_sha256": profile.get("profile_sha256"), "sha256": file_digest(out), "tier": args.qc_tier,
+                        "dependency": dependency, "manifest_sha256": file_digest(chunk_dir / "manifest.json"),
                         "inputs": {p.name: value for p, value in fingerprints.items()}})
     print(out)
     return 0

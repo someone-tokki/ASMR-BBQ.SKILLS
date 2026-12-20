@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from workflow_io import now_utc, write_json
+from workflow_io import now_utc, write_json, writer_lock
 
 
 USER_FILES = {
@@ -57,30 +57,35 @@ def ensure_file(path: Path, title: str) -> None:
         path.write_text(f"# {title}\n\n", encoding="utf-8")
 
 
+def initialize_user_files(user_dir):
+    for key, rel in USER_FILES.items():
+        title = {
+            "style": "User ASMR Style Rules",
+            "terms": "User ASMR Terms",
+            "risk_notes": "User ASMR Risk Notes",
+            "pending": "User ASMR Pending Notes",
+            "work_index": "ASMR Work Learning Index",
+            "review_queue": "Shared Corpus Review Queue",
+            "review_queue_json": "[]",
+            "risk_patterns": '{"version": 1, "patterns": []}',
+        }.get(key, key)
+        path = user_dir / rel
+        if key in {"risk_patterns", "review_queue_json"}:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                path.write_text(f"{title}\n", encoding="utf-8")
+        else:
+            ensure_file(path, title)
+
+
 def build_report(project_root: Path, *, user_learning_dir: Path | None = None, codex_home: Path | None = None, create: bool) -> dict[str, Any]:
     user_dir = user_learning_dir or (codex_home / "asmr-subtitle-translator" / "learning" if codex_home else default_user_learning_dir())
     work_dir = work_record_dir(project_root)
     user_paths = {key: (user_dir / rel).as_posix() for key, rel in USER_FILES.items()}
     work_paths = {key: (work_dir / rel).as_posix() for key, rel in WORK_FILES.items()}
     if create:
-        for key, rel in USER_FILES.items():
-            title = {
-                "style": "User ASMR Style Rules",
-                "terms": "User ASMR Terms",
-                "risk_notes": "User ASMR Risk Notes",
-                "pending": "User ASMR Pending Notes",
-                "work_index": "ASMR Work Learning Index",
-                "review_queue": "Shared Corpus Review Queue",
-                "review_queue_json": "[]",
-                "risk_patterns": '{"version": 1, "patterns": []}',
-            }.get(key, key)
-            path = user_dir / rel
-            if key in {"risk_patterns", "review_queue_json"}:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                if not path.exists():
-                    path.write_text(f"{title}\n", encoding="utf-8")
-            else:
-                ensure_file(path, title)
+        with writer_lock(user_dir / ".learning.lock"), writer_lock(user_dir / "review_queue/index.lock"):
+            initialize_user_files(user_dir)
         work_dir.mkdir(parents=True, exist_ok=True)
         (work_dir / "imported").mkdir(parents=True, exist_ok=True)
     return {
@@ -95,6 +100,9 @@ def build_report(project_root: Path, *, user_learning_dir: Path | None = None, c
         "user_paths": user_paths,
         "work_paths": work_paths,
         "read_order": ["builtin", "user_learning", "work_record"],
+        "retrieval_priority": ["work", "user", "builtin"],
+        "user_memory": str(user_dir / "memory.json"),
+        "project_memory": str(work_dir / "memory.json"),
         "write_policy": {
             "builtin": "read_only",
             "user_learning": "confirmed_only",

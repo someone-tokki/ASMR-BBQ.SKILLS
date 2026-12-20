@@ -5,29 +5,21 @@ import argparse
 import json
 import re
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
 
 from tqdm import tqdm
 
+from chat_provider import extract_json_array, post_json, retry_response
+from subtitle_prompts import TRANSLATE_PROMPT as SYSTEM_PROMPT, TRANSLATE_VERSION as PROMPT_VERSION
 from preflight_gate import add_preflight_args, enforce_preflight
 from resolve_chunk_profile import apply_limits
+from subtitle_memory import memory_for, hint_prompt
 from subtitle_chunking import build_semantic_chunks, Chunk, chunk_summary
 from subtitle_io import checked_srt, compose_srt_text, format_srt_timestamp, Subtitle
 from track_scope import check_subtitles
 from workflow_io import digest, file_digest, now_utc, read_json, write_json, write_text_atomic
 
-
-SYSTEM_PROMPT = """你是专业的日译中 ASMR 字幕翻译器。
-要求：
-- 输出自然、有人情味、符合情境的简体中文。
-- 保留亲密、撒娇、停顿、耳语的感觉，但不要生硬直译。
-- 拟声词、喘息、亲吻/耳语/摩擦等重复声音可以简化为短中文或方括号提示，例如「[耳语]」「[亲吻声]」「……」。
-- 修正常见 ASR 错字，但不要改写剧情。
-- 只返回 JSON 数组，不要解释，不要 Markdown。
-"""
 
 ALLOWED_FLAGS = {
     "asr_uncertain",
@@ -40,7 +32,6 @@ ALLOWED_FLAGS = {
     "needs_context",
 }
 
-PROMPT_VERSION = "translate-v3"
 
 PRESETS = {
     "safe": {
@@ -94,52 +85,6 @@ def simplify_source_text(text: str) -> str:
     return text
 
 
-def post_json(url: str, api_key: str, payload: dict, timeout: int) -> dict:
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            return json.loads(response.read())
-    except urllib.error.HTTPError as exc:
-        try:
-            detail = exc.read().decode("utf-8", errors="replace").strip()
-        except Exception:
-            detail = ""
-        if len(detail) > 1000:
-            detail = detail[:1000] + "...[truncated]"
-        model = str(payload.get("model") or "")
-        message = f"HTTP {exc.code} from {url} while calling model '{model}'."
-        if exc.code == 500:
-            message += (
-                " For local stage switches, common causes are: the previous stage model still occupies memory; "
-                "the target model failed to load or is too large; the backend cannot hot-switch models from the "
-                "request model field; the model id is wrong; or the service needs a manual reload/restart. "
-                "Run scripts/prepare_model_stage.py for the target stage before retrying."
-            )
-        if detail:
-            message += f" Response body: {detail}"
-        raise RuntimeError(message) from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Could not reach {url}: {exc}") from exc
-
-
-def extract_json_array(text: str) -> list[dict]:
-    text = text.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
-    parsed = json.loads(text)
-    if not isinstance(parsed, list) or any(not isinstance(row, dict) for row in parsed):
-        raise ValueError("Expected a JSON array of objects")
-    return parsed
-
-
 def validated_translation(rows, indexes):
     result, flags = {}, {}
     for row in rows:
@@ -156,16 +101,6 @@ def validated_translation(rows, indexes):
     return result, flags
 
 
-def retry_response(call):
-    for attempt in range(3):
-        try:
-            return call()
-        except (ValueError, KeyError, IndexError, TypeError, AttributeError):
-            if attempt == 2:
-                raise
-            time.sleep(0.25 * (attempt + 1))
-
-
 def translate_chunk(
     items: list[dict],
     context_before: list[dict],
@@ -176,6 +111,7 @@ def translate_chunk(
     model: str,
     timeout: int,
     reasoning_token_budget: int,
+    hints=(),
 ) -> tuple[dict[int, str], dict[int, list[str]]]:
     user_payload = json.dumps(
         {
@@ -189,7 +125,7 @@ def translate_chunk(
     payload = {
         "model": model,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": SYSTEM_PROMPT + hint_prompt(hints)},
             {
                 "role": "user",
                 "content": (
@@ -231,7 +167,7 @@ def chunk_signature(
         "prompt_version": PROMPT_VERSION,
         "model": model,
         "base_url": base_url.rstrip("/"),
-        "settings": settings,
+        "settings": {k: v for k, v in settings.items() if k != "input_sha256"},
         "target_indexes": chunk.target_indexes,
         "items": chunk.items,
         "context_before": context_before,
@@ -328,19 +264,25 @@ def main() -> int:
         hard_chars=args.hard_chars, halo=max(args.context_before, args.context_after))
     settings = {key: getattr(args, key) for key in [*PRESETS[args.preset], "model", "base_url", "reasoning_token_budget"]}
     settings.update(prompt=digest(SYSTEM_PROMPT), input_sha256=src_hash)
+    track = src.name.removesuffix(".ja.asr.srt")
+    memory = memory_for(Path(args.project_root), profile["stages"]["translate"])
+    memory_key = memory.signature("\n".join(c.content for c in cues), track)
     manifest = {"version": 3, "input_srt": str(src), "output_srt": str(out), "settings": settings,
-                "prompt_version": PROMPT_VERSION, "chunks": []}
+                "prompt_version": PROMPT_VERSION, "chunks": [], "memory": memory_key,
+                "preset": args.preset, "backend": profile["stages"]["translate"]["backend"]}
     jobs = []
     for chunk in chunks:
         before = chunk.context_before[-args.context_before:] if args.context_before else []
         after = chunk.context_after[:args.context_after]
+        hints = memory.chunk([*before, *chunk.items, *after], track)
         signature = chunk_signature(chunk=chunk, context_before=before, context_after=after,
-                                    model=args.model, base_url=args.base_url, settings=settings)
+                                    model=args.model, base_url=args.base_url,
+                                    settings={**settings, "memory": digest(hint_prompt(hints))})
         start, end = chunk_range(chunk)
         cache = chunk_cache_path(cache_dir, chunk_no=chunk.chunk_no, start_i=start, end_i=end)
-        record = {**chunk_summary(chunk), "status": "planned", "signature": signature, "cache_path": str(cache)}
+        record = {**chunk_summary(chunk), "memory_ids": [h["id"] for h in hints], "status": "planned", "signature": signature, "cache_path": str(cache)}
         manifest["chunks"].append(record)
-        jobs.append((chunk, before, after, record, cache))
+        jobs.append((chunk, before, after, record, cache, hints))
     plan = out.with_suffix(out.suffix + ".translate_plan.json")
     write_json(plan, manifest)
     if args.plan_only:
@@ -355,7 +297,7 @@ def main() -> int:
             from shutil import copy2
             copy2(out, out.with_name(f"{out.name}.{old_hash[:12]}.bak"))
     translations, flags = {}, {}
-    for chunk, before, after, record, cache in tqdm(jobs, unit="chunk", position=args.progress_position):
+    for chunk, before, after, record, cache, hints in tqdm(jobs, unit="chunk", position=args.progress_position):
         cached = (load_cached_chunk(cache, record["signature"], chunk.target_indexes)
                   if args.resume and not args.force else None)
         if cached:
@@ -364,7 +306,7 @@ def main() -> int:
         else:
             values, tags = retry_response(lambda: translate_chunk(
                 chunk.items, before, after, url=args.base_url + "/chat/completions", api_key=args.api_key,
-                model=args.model, timeout=args.timeout, reasoning_token_budget=args.reasoning_token_budget))
+                model=args.model, timeout=args.timeout, reasoning_token_budget=args.reasoning_token_budget, hints=hints))
             rows = [{"i": i, "zh": text, "flags": tags.get(i, [])} for i, text in values.items()]
             validated_translation(rows, chunk.target_indexes)
             write_json(cache, {"signature": record["signature"], "status": "ok", "rows": rows, "sha256": digest(rows)})
@@ -374,6 +316,9 @@ def main() -> int:
         translations.update(values)
         flags.update(tags)
     text = compose_srt_text([Subtitle(c.index, c.start, c.end, translations[c.index]) for c in cues])
+    current = memory_for(Path(args.project_root), profile["stages"]["translate"])
+    if current.signature("\n".join(c.content for c in cues), track) != memory_key:
+        raise SystemExit("Memory changed while translating. Resume with the current rules.")
     if file_digest(src) != src_hash or (file_digest(out) if out.exists() else None) != old_hash:
         raise SystemExit("Subtitles changed while translating")
     write_text_atomic(out, text)

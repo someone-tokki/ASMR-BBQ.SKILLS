@@ -8,7 +8,7 @@ from typing import Any
 
 from resolve_learning_paths import build_report as build_learning_paths_report, default_user_learning_dir
 from update_learning_library import read_config
-from workflow_io import digest, now_utc, write_json, write_text_atomic
+from workflow_io import digest, now_utc, write_json, write_text_atomic, writer_lock
 
 
 CHOICES = {"agent-assisted", "user-review", "skip"}
@@ -49,6 +49,7 @@ def project_summary(config: dict[str, Any]) -> dict[str, str]:
         "work_id": str(config.get("work_id") or "UNKNOWN"),
         "project_type": str(config.get("project_type") or "unknown"),
         "project_root": str(paths.get("project_root") or ""),
+        "delivery": str(config.get("delivery", "")),
         "output_format": str(settings.get("output_format") or "unknown"),
         "asr_backend": str(models.get("asr_backend") or "unknown"),
         "translate_backend": str(models.get("translate_backend") or "unknown"),
@@ -140,26 +141,18 @@ def build_packet_json(summary: dict[str, str], *, choice: str, evidence_paths: l
     }
 
 
-def append_queue(index_path: Path, summary: dict[str, str], packet_path: Path, choice: str) -> None:
-    ensure_file(index_path, "Shared Corpus Review Queue")
-    existing = index_path.read_text(encoding="utf-8")
-    marker = f"- {summary['work_id']}:"
-    if marker in existing and packet_path.as_posix() in existing:
-        return
-    entry = (
-        f"- {summary['work_id']}: {choice}; "
-        f"packet `{packet_path.as_posix()}`; "
-        f"created_at {now_utc()}; status pending\n"
-    )
-    index_path.write_text(existing.rstrip() + "\n" + entry, encoding="utf-8")
-
-
 def append_queue_json(index_json_path: Path, summary: dict[str, str], packet_md: Path, packet_json: Path, choice: str) -> None:
+    with writer_lock(index_json_path.with_suffix(".lock")):
+        _enqueue(index_json_path, summary, packet_md, packet_json, choice)
+
+
+def _enqueue(index_json_path, summary, packet_md, packet_json, choice):
     entries = read_json_if_exists(index_json_path, [])
     if not isinstance(entries, list):
-        entries = []
+        raise ValueError("Invalid queue index")
     for entry in entries:
         if isinstance(entry, dict) and entry.get("packet_json") and Path(entry["packet_json"]).resolve() == packet_json.resolve():
+            save_queue(index_json_path, entries)
             return
     entries.append(
         {
@@ -173,7 +166,18 @@ def append_queue_json(index_json_path: Path, summary: dict[str, str], packet_md:
             "next_action": "Fill candidates, set candidate decision=approve/reject/pending, then run manage_shared_corpus_review.py --apply-approved --packet <packet_json>.",
         }
     )
-    write_json(index_json_path, entries)
+    save_queue(index_json_path, entries)
+
+
+def save_queue(path, entries):
+    write_json(path, entries)
+    md = path.with_suffix(".md")
+    marker = "<!-- generated queue -->"
+    previous = md.read_text(encoding="utf-8") if md.is_file() else "# Shared Corpus Review Queue"
+    lines = [previous.split(marker)[0].rstrip(), "", marker]
+    lines.extend(f"- {e['work_id']}: {e['choice']} · {e['status']} · `{e['packet_md']}`"
+                 for e in entries if isinstance(e, dict) and all(k in e for k in ("work_id", "choice", "status", "packet_md")))
+    write_text_atomic(path.with_suffix(".md"), "\n".join(lines) + "\n")
 
 
 def default_queue_paths() -> tuple[Path, Path]:
@@ -184,7 +188,7 @@ def default_queue_paths() -> tuple[Path, Path]:
 def queue_report(index_json_path: Path) -> dict[str, Any]:
     entries = read_json_if_exists(index_json_path, [])
     if not isinstance(entries, list):
-        entries = []
+        raise ValueError("Invalid queue index")
     normalized = [entry for entry in entries if isinstance(entry, dict)]
     pending_entries = [
         entry
@@ -223,9 +227,9 @@ def append_markdown_once(path: Path, title: str, entry: str, marker: str) -> boo
         return False
     ensure_file(path, title)
     existing = path.read_text(encoding="utf-8")
-    if f"<!-- shared-corpus:{marker} -->" in existing:
-        return False
     block = f"\n<!-- shared-corpus:{marker} -->\n{entry.rstrip()}\n"
+    if f"<!-- shared-corpus:{marker} -->" in existing:
+        return block in existing  # Retry after the reference was saved but the packet was not.
     write_text_atomic(path, existing.rstrip() + "\n" + block)
     return True
 
@@ -238,6 +242,8 @@ def append_risk_pattern_once(path: Path, candidate: dict[str, Any]) -> bool:
     rule = risk_pattern_from_item(item, 0)
     previous = load_patterns_from_file(path) if path.exists() else ()
     compile_patterns((*previous, rule))
+    if rule in previous:
+        return True
     if rule.name in {p.name for p in previous + load_patterns_from_file(DEFAULT_RULES_PATH)}:
         return False
     data = read_json_if_exists(path, [])
@@ -249,6 +255,11 @@ def append_risk_pattern_once(path: Path, candidate: dict[str, Any]) -> bool:
 
 
 def update_queue_status(index_json_path: Path, packet_json: Path, status: str) -> None:
+    with writer_lock(index_json_path.with_suffix(".lock")):
+        _update_queue_status(index_json_path, packet_json, status)
+
+
+def _update_queue_status(index_json_path, packet_json, status):
     entries = read_json_if_exists(index_json_path, [])
     if not isinstance(entries, list):
         return
@@ -259,10 +270,15 @@ def update_queue_status(index_json_path: Path, packet_json: Path, status: str) -
             entry["updated_at"] = now_utc()
             changed = True
     if changed:
-        write_json(index_json_path, entries)
+        save_queue(index_json_path, entries)
 
 
 def apply_approved(packet_json: Path, *, user_learning_dir: Path | None = None) -> dict[str, Any]:
+    with writer_lock((user_learning_dir or default_user_learning_dir()) / ".learning.lock"):
+        return _apply_approved(packet_json, user_learning_dir=user_learning_dir)
+
+
+def _apply_approved(packet_json, *, user_learning_dir):
     packet = read_json_if_exists(packet_json, {})
     if not isinstance(packet, dict) or not isinstance(packet.get("candidates"), list):
         raise SystemExit(f"Invalid packet JSON: {packet_json}")
@@ -288,6 +304,8 @@ def apply_approved(packet_json: Path, *, user_learning_dir: Path | None = None) 
     work = packet.get("work", {}).get("work_id")
     if not work or work == "UNKNOWN":
         work = digest(str(packet_json.resolve()))[:16]
+    if packet.get("work", {}).get("delivery"):
+        work += ":" + packet["work"]["delivery"][:16]
     ids = [str(c.get("id", "")) for c in packet["candidates"] if isinstance(c, dict)]
     if len(ids) != len(packet["candidates"]) or len(set(ids)) != len(ids) or "" in ids:
         raise ValueError("Missing or duplicate candidate IDs")
@@ -348,7 +366,7 @@ def main() -> int:
         if args.json_out:
             out = Path(args.json_out).expanduser()
             out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            write_json(out, report)
         return 0
 
     if args.apply_approved:
@@ -378,6 +396,10 @@ def main() -> int:
 
     config = read_config(project_root)
     summary = project_summary(config)
+    if config.get("delivery"):
+        label = "shared_corpus_review_" + config["delivery"][:16]
+        packet_path = packet_path.with_name(label + ".md")
+        packet_json_path = packet_json_path.with_name(label + ".json")
     if not summary["project_root"]:
         summary["project_root"] = project_root.as_posix()
 
@@ -387,7 +409,6 @@ def main() -> int:
             packet_path.write_text(build_packet(summary, choice=args.choice, evidence_paths=args.evidence), encoding="utf-8")
         if not packet_json_path.exists():
             write_json(packet_json_path, build_packet_json(summary, choice=args.choice, evidence_paths=args.evidence, packet_md=packet_path))
-        append_queue(queue_path, summary, packet_path, args.choice)
         append_queue_json(queue_json_path, summary, packet_path, packet_json_path, args.choice)
 
     report = {
@@ -404,7 +425,7 @@ def main() -> int:
     if args.json_out:
         out = Path(args.json_out).expanduser()
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        write_json(out, report)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 

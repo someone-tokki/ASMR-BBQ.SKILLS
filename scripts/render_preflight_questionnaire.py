@@ -103,7 +103,7 @@ def render(project_root: Path, source_root: Path, scope: dict[str, Any], source:
             "请分别确认：backend、base URL（如适用）与 chat 模型；不得从 ASR 自动沿用。",
             "",
             "## 5. QC（qc）",
-            "请分别确认：backend、base URL（如适用）与 QC chat 模型；QC 必须是独立确认项。",
+            "请独立确认 QC 的 backend、base URL（如适用）、模型及等级。启用时默认 two-pass，只有 draft 可明确填写 off。",
             "",
             "## 6. 输出格式（output_format）",
             "请选择：vtt / srt / both。",

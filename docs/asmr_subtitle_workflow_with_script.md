@@ -73,7 +73,8 @@ DLsite 音声自带字幕常见格式是 WebVTT。默认最终导出格式按 `.
 5. 台本对照
 
    - 若台本是 PDF，先抽取文本。
-   - 使用 `compare_asr_to_script.py` 生成 ASR 与台本的模糊比对报告。
+   - 使用 `compare_asr_to_script.py` 生成 ASR 与台本的模糊比对报告。下例的 `--pdf` 兼容旧命令。PDF、UTF-8 TXT、Markdown、HTML 均可用 `--script`。没有对应台本的特典可用 `--skip-track` 逐个指定轨道名。
+   - 默认同时生成 `asr_vs_script_report.json`，记录版本、字幕摘要、对应页或行范围、相似度及候选编号。文本按 40 行分组，HTML 取提取后的文本行。相似度用于定位复听范围，不能直接判断译文对错。更新台本或日文后重新比对，保持默认 JSON 位置供工作流读取。
 
    ```bash
    python scripts/compare_asr_to_script.py \

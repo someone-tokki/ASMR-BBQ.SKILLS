@@ -116,6 +116,12 @@ def validate(profile: dict[str, Any], stage: str) -> list[str]:
         current = stages.get(name, {}) if isinstance(stages.get(name), dict) else {}
         backend = current.get("backend")
         require(bool(backend), f"{name}.backend is missing", errors)
+        if name == "qc" and profile.get("version") == 2:
+            from workflow_policy import resolve_qc_tier
+            try:
+                resolve_qc_tier(profile.get("quality_mode"), backend, current.get("tier", ""))
+            except ValueError as exc:
+                errors.append(f"Reconfirm QC: {exc}")
         if backend in {"none", "off"} or (name == "qc" and current.get("tier") == "off"):
             require(name == "qc" and profile.get("quality_mode") == "draft",
                     f"{name} cannot be disabled in this mode", errors)

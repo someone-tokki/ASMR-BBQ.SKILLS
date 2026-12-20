@@ -21,35 +21,64 @@ def offset_segment(row, offset):
 
 
 def merge_windows(windows, duration):
-    # Adjacent windows own opposite halves of their shared context. A midpoint
-    # on the seam belongs to the later window, including after a restart.
-    kept = []
-    for plan, rows in windows:
-        start = plan["start_sec"]
-        left = start + plan["overlap_before_sec"] / 2
-        right = plan["end_sec"] - plan["overlap_after_sec"] / 2
+    """Match adjacent windows before filtering. Never discard an unpaired cue."""
+    candidates, review = [], []
+    previous = []
+    for number, (plan, rows) in enumerate(windows):
+        offset = plan["start_sec"]
+        current = []
         for row in rows:
-            cue = offset_segment(row, start)
+            cue = offset_segment(row, offset)
             cue["end"] = min(cue["end"], duration)
-            if not left <= (cue["start"] + cue["end"]) / 2 < right:
+            if cue["end"] <= cue["start"]:
+                raise ValueError("Invalid ASR window boundary")
+            current.append(cue)
+        right_edge = offset + plan["overlap_before_sec"]
+        left = [c for c in previous if c["end"] > offset]
+        right = [c for c in current if c["start"] < right_edge]
+        matched = set()
+        cursor = 0
+        for i, cue in enumerate(current):
+            if cue['start'] >= right_edge:
                 continue
-            if kept and cue["start"] < kept[-1]["end"]:
-                prev = kept[-1]
-                if prev["text"] == cue["text"]:
-                    if cue["end"] - cue["start"] > prev["end"] - prev["start"]:
-                        cue["id"] = prev["id"]
-                        kept[-1] = cue
-                    continue
-                # Preserve both utterances when timing jitter straddles a seam.
-                seam = round((prev["end"] + cue["start"]) / 2, 3)
-                if not prev["start"] < seam < cue["end"]:
-                    raise ValueError("Unresolved segment overlap. Inspect the ASR checkpoints.")
-                prev["end"] = cue["start"] = seam
-            cue["id"] = len(kept)
-            kept.append(cue)
+            options = []
+            for pos, other in enumerate(left[cursor:], cursor):
+                overlap = min(cue["end"], other["end"]) - max(cue["start"], other["start"])
+                span = max(cue["end"], other["end"]) - min(cue["start"], other["start"])
+                if other["text"].strip() == cue["text"].strip() and overlap / span >= 0.4:
+                    options.append((overlap / span, pos))
+            if not options:
+                continue
+            _, pos = max(options)
+            cursor = pos + 1
+            old = left[pos]
+            matched.update([id(old), id(cue)])
+            if (cue["start"] - offset) > (right_edge - old["end"]):
+                old.update(cue)
+            current[i] = old
+        for cue in left + right:
+            if id(cue) not in matched:
+                review.append({"window": number + 1, "start": cue["start"], "end": cue["end"],
+                               "text": cue["text"], "reason": "unmatched_overlap"})
+        candidates.extend(c for c in current if id(c) not in matched)
+        previous = current
+    kept = []
+    for cue in sorted(candidates, key=lambda row: (row["start"], row["end"])):
+        if kept and cue["start"] < kept[-1]["end"]:
+            prev = kept[-1]
+            seam = round((prev["end"] + cue["start"]) / 2, 3)
+            if not prev["start"] < seam < cue["end"]:
+                raise ValueError("Unresolved segment overlap. Inspect the ASR checkpoints.")
+            prev["end"] = cue["start"] = seam
+        cue["id"] = len(kept)
+        kept.append(cue)
     if not kept:
         raise ValueError("No timed speech found in ASR windows")
-    return {"segments": kept, "text": "".join(row["text"] for row in kept)}
+    for cue in kept:
+        if cue.get("words"):
+            cue["words"] = [dict(w, start=max(cue["start"], w["start"]), end=min(cue["end"], w["end"]))
+                            for w in cue["words"] if w["end"] > cue["start"] and w["start"] < cue["end"]]
+    return {"segments": kept, "text": "".join(row["text"] for row in kept), "join_review": review}
 
 
 def transcribe_windows(audio: Path, cache: Path, args, transcribe, check):

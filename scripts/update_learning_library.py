@@ -22,18 +22,28 @@ def project_config_path(project_root: Path) -> Path:
 
 def read_config(project_root: Path) -> dict[str, Any]:
     path = project_config_path(project_root)
-    if path.exists():
-        return json.loads(path.read_text(encoding="utf-8"))
-    root = project_root if project_root.name != "project_config.json" else project_root.parent
-    return {
-        "work_id": root.name,
-        "project_type": "unknown",
-        "paths": {"project_root": root.as_posix()},
-        "models": {},
-        "settings": {},
-        "artifacts": {},
-        "notes": [],
+    root = path.parent
+    config = read_json_if_exists(path) or {
+        "work_id": root.parent.name, "project_type": "unknown", "paths": {"project_root": root.as_posix()},
+        "models": {}, "settings": {}, "artifacts": {}, "notes": [],
     }
+    delivery = read_json_if_exists(root / "export_report.json") or {}
+    actual = delivery
+    if not delivery.get("stages") and (root / "run_profile.json").is_file():
+        from check_preflight import load_profile, validate
+        profile = load_profile(root)
+        if not validate(profile, "all"):
+            actual = profile
+    if actual.get("stages") and actual.get("output_format"):
+        config.setdefault("settings", {})["output_format"] = actual["output_format"]
+        for stage, values in actual["stages"].items():
+            for key in ("backend", "model", "tier", "tool"):
+                config.setdefault("models", {})[stage + "_" + key] = values.get(key) or ""
+    if delivery.get("token"):
+        config["delivery"] = delivery["token"]
+        config["deferred_count"] = delivery.get("deferred_count", 0)
+        config["imported"] = delivery.get("imported", [])
+    return config
 
 
 def count_json_issues(data: Any) -> int | None:
@@ -93,7 +103,7 @@ def build_work_record_entry(config: dict[str, Any], *, today: str) -> str:
     readability_count = count_json_issues(read_json_if_exists(readability_report))
 
     lines = [
-        f"## {work_id}",
+        f"## {work_id}" + (f" · {config['delivery'][:16]}" if config.get("delivery") else ""),
         "",
         f"- 日期：{today}",
         f"- 类型：{project_type}",
@@ -104,6 +114,8 @@ def build_work_record_entry(config: dict[str, Any], *, today: str) -> str:
         report_line("促销中文字幕工作目录", promo_zh_srt_dir, count_files(promo_zh_srt_dir, "*.zh.srt")),
         report_line("促销最终字幕目录", promo_final_dir, count_files(promo_final_dir, "*.zh.*")),
         f"- 工具/后端：ASR `{models.get('asr_backend', '未记录')}` / 翻译 `{models.get('translate_backend', '未记录')}` / QC `{models.get('qc_model', '未记录')}`",
+        f"- 模型记录（确认单）：ASR {models.get('asr_model') or '—'} / 翻译 {models.get('translate_model') or models.get('translate_tool') or '—'} / QC {models.get('qc_model') or models.get('qc_tool') or '—'}",
+        f"- QC 范围 {models.get('qc_tier') or '未记录'}，待复听 {config.get('deferred_count', '未记录')}，认可的导入稿 {len(config.get('imported', []))} 轨",
         "- 检查记录：",
         report_line("结构校验", validate_report),
         report_line("风险扫描", risk_report, risk_count),
@@ -174,7 +186,8 @@ def main() -> int:
     user_work_index = user_learning_dir / "references/work-index.md"
     user_review_queue = user_learning_dir / "review_queue/index.json"
     user_risk_patterns = user_learning_dir / "data/subtitle_risk_patterns.local.json"
-    shared_review = work_record.parent / "shared_corpus_review.json"
+    suffix = "_" + config["delivery"][:16] if config.get("delivery") else ""
+    shared_review = work_record.parent / f"shared_corpus_review{suffix}.json"
 
     entry = build_work_record_entry(config, today=args.date)
     draft = (
@@ -203,7 +216,7 @@ def main() -> int:
         print(draft, end="")
 
     if args.append_work_record:
-        added = append_block(work_record, f"## {work_id}", entry)
+        added = append_block(work_record, entry.splitlines()[0], entry)
         print(f"work_record_appended={str(added).lower()}")
 
     if args.promote_confirmed:

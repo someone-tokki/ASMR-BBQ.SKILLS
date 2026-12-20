@@ -10,3 +10,10 @@ generated_subtitles/
 docs/implementation_log.md
 subtitle_project/
 .*.subtitle_exports.json
+.*.subtitle_exports.pending.json
+.*.subtitle_exports.lock
+memory_index.sqlite3*
+memory.json
+learning/
+*.memory-export.json
+subtitles/
