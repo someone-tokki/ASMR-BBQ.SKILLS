@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -25,7 +26,8 @@ from workflow_io import digest, file_digest, read_json, visible_files, write_jso
 
 def tool(name, *args, optional=False):
     command = [sys.executable, str(Path(__file__).with_name(name + ".py")), *map(str, args)]
-    result = subprocess.run(command, stdout=subprocess.PIPE, text=True)
+    result = subprocess.run(command, stdout=subprocess.PIPE, encoding="utf-8",
+                            env={**os.environ, "PYTHONIOENCODING": "utf-8"})
     if result.returncode and not optional:
         raise SystemExit(result.stdout.strip() or f"{name} failed ({result.returncode})")
     return result.stdout
@@ -58,6 +60,8 @@ def discover(work, root):
         "inventory_sha256": digest([inventory, sources]),
         "scope": "", "selected_audio_dirs": [], "selected_audio_files": [],
         "quality_mode": "", "output_format": "", "wav_only_strategy": "",
+        "flash_reasoning": "off",
+        "composite_asr": {"enabled": False, "backend": "", "model": "", "base_url": "", "max_seconds": 120},
         "stages": {name: {"backend": "", "model": "", "base_url": "", **({"tool": ""} if name != "asr" else {}), **({"tier": ""} if name == "qc" else {})}
                    for name in ("asr", "translate", "qc")},
     }
@@ -88,6 +92,20 @@ def confirm(root, path):
                answers["quality_mode"], "--output-format", answers["output_format"]]
     for name in sorted(REQUIRED_CONFIRMATION_ITEMS):
         options.extend(["--confirmed-item", name])
+    options.extend(["--flash-reasoning", answers.get("flash_reasoning", "off")])
+    secondary = answers.get("composite_asr", {})
+    if not isinstance(secondary, dict) or type(secondary.get("enabled", False)) is not bool:
+        raise SystemExit("composite_asr.enabled must be a boolean")
+    if secondary.get("enabled"):
+        if (not isinstance(secondary.get("model"), str)
+                or not isinstance(secondary.get("base_url", ""), str)
+                or type(secondary.get("max_seconds", 120)) is not int):
+            raise SystemExit("Secondary ASR requires a model, a string URL and an integer audio budget")
+        options.extend(["--confirmed-item", "composite_asr",
+                        "--secondary-asr-backend", secondary["backend"],
+                        "--secondary-asr-model", secondary["model"],
+                        "--secondary-asr-base-url", secondary.get("base_url", ""),
+                        "--secondary-asr-max-seconds", secondary.get("max_seconds", 120)])
     for stage in ("asr", "translate", "qc"):
         entry = stages[stage]
         backend = entry["backend"]
@@ -172,7 +190,7 @@ def run_checks(root, ja, zh, token):
     tool("validate_subtitles", "--asr-dir", ja, "--zh-dir", zh, "--json-out", root / "validate_report.json")
     for name, output in [("scan_subtitle_risks", "risk_report.json"), ("subtitle_readability", "readability_report.json")]:
         tool(name, *visible_files(zh, "*.zh.srt"), "--json-out", root / output)
-    write_json(root / "listening_review.json", listening_report(root, visible_files(ja, "*.ja.asr.srt")))
+    write_json(root / "listening_review.json", listening_report(root, visible_files(ja, "*.ja.asr.srt"), load_profile(root)))
     write_json(root / "checks.json", {"token": token, "reports": check_reports(root)})
 
 
@@ -258,6 +276,9 @@ def resume(root, args, state=None):
     paired = ["--asr-dir", ja, "--zh-dir", zh]
     if action == "asr":
         run_asr(root, profile, ja, args)
+    elif action == "composite-asr":
+        from composite_asr import run
+        run(root, profile, visible_files(ja, "*.ja.asr.srt"))
     elif action == "confirm-translation":
         if not args.accept_existing_translation:
             raise SystemExit("Verify the source and contents of existing translations, then resume --accept-existing-translation")

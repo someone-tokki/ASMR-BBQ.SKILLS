@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from tqdm import tqdm
+from flash import Flash, level_for, packed_qc, packs, split_request
 
 from subtitle_prompts import QC_PROMPT as SYSTEM_PROMPT, QC_VERSION as PROMPT_VERSION
 from preflight_gate import add_preflight_args, enforce_preflight
@@ -74,6 +75,8 @@ def qc_chunk(
     qc_pass: str,
     reasoning_token_budget: int,
     hints=(),
+    flash=None,
+    level=0,
 ) -> list[dict]:
     context_line = f"本作上下文：{context}\n" if context else ""
     pass_line = (
@@ -90,7 +93,7 @@ def qc_chunk(
             "context_after": context_after,
         },
         ensure_ascii=False,
-        indent=2,
+        **({"separators": (",", ":")} if flash else {"indent": 2}),
     )
     payload = {
         "model": model,
@@ -115,7 +118,11 @@ def qc_chunk(
         "max_tokens": max(1200, reasoning_token_budget, sum(len(x["ja"]) + len(x["zh"]) for x in items) * 2 + 800),
         "chat_template_kwargs": {"enable_thinking": False},
     }
-    data = post_json(url, api_key, payload, timeout)
+    if flash:
+        payload["max_tokens"] = max(384, 160 + len(items)*100 + sum(len(x["zh"]) for x in items))
+        data = flash.request(post_json, url, api_key, payload, timeout, qc_pass, level=level)
+    else:
+        data = post_json(url, api_key, payload, timeout)
     content = data["choices"][0]["message"].get("content", "")
     result = extract_json_array(content)
     return checked_issues(result, [row["i"] for row in items], qc_pass)
@@ -330,6 +337,48 @@ def build_qc_plan(
     return [("standard", chunks_for("standard", pairs))]
 
 
+def run_flash_jobs(jobs, flash, args, context, report):
+    url = args.base_url + "/chat/completions"
+    for pack in tqdm(packs(jobs, min(4800, args.hard_chars * 3)), unit="request"):
+        pending = []
+        for job in pack:
+            name, chunk, record, cache, hints = job
+            existing = (load_cached_chunk(cache, record["signature"], chunk.target_indexes, record["pass"])
+                        if args.resume and not args.force else None)
+            if existing is None:
+                pending.append(job)
+            else:
+                record.update(status="cached", issue_count=len(existing))
+                report[name].extend(existing)
+        results = (packed_qc(flash, pending, post_json, checked_issues, url, args.api_key, args.model,
+                             args.timeout, context) if len(pending) > 1 else {})
+        # Persist valid windows before any individual repair, including on interrupted runs.
+        def save(job, issues):
+            name, chunk, record, cache, _ = job
+            issues = checked_issues(issues, chunk.target_indexes, record["pass"])
+            write_json(cache, {"status": "ok", "signature": record["signature"], "issues": issues,
+                               "sha256": digest(issues)})
+            record.update(status="ok", issue_count=len(issues))
+            report[name].extend(issues)
+
+        for n, issues in results.items():
+            save(pending[n-1], issues)
+        for n, job in enumerate(pending, 1):
+            if n in results:
+                continue
+            name, chunk, record, cache, hints = job
+
+            def check(items, before, after):
+                return qc_chunk(items, before, after, url=url, api_key=args.api_key, model=args.model,
+                                timeout=args.timeout, context=context, qc_pass=record["pass"], hints=hints,
+                                reasoning_token_budget=0, flash=flash, level=record["level"])
+
+            parts = split_request(check, chunk.items, chunk.context_before, chunk.context_after)
+            save(job, [issue for part in parts for issue in part])
+    for issues in report.values():
+        issues.sort(key=lambda row: (row["qc_pass"] == "deep", row["i"]))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--asr-dir", required=True)
@@ -385,6 +434,10 @@ def main() -> int:
         "target_chars", "hard_chars", "context_halo", "deep_neighbor_window", "deep_hard_chars",
         "deep_target_chars", "reasoning_token_budget")}
     settings["prompt"] = digest(SYSTEM_PROMPT)
+    policy = profile["stages"]["qc"].get("flash")
+    flash = Flash(policy, root) if policy else None
+    if flash:
+        settings["flash"] = policy
     ja_files = visible_files(asr_dir, "*.ja.asr.srt")
     zh_files = visible_files(zh_dir, "*.zh.srt")
     if not ja_files or {p.name.removesuffix(".ja.asr.srt") for p in ja_files} != {
@@ -403,7 +456,7 @@ def main() -> int:
         except (ValueError, KeyError, TypeError, OSError):
             pass
     jobs, report, fingerprints = [], {}, {}
-    listening = listening_report(root, ja_files)
+    listening = listening_report(root, ja_files, profile)
     dependency = qc_dependencies(root, profile, ja_files, zh_files, memory=memory,
                                  flags_dir=flags_dir, patterns=patterns, listening=listening)
     for file_no, ja in enumerate(ja_files, 1):
@@ -414,6 +467,9 @@ def main() -> int:
         track = ja.name.removesuffix(".ja.asr.srt")
         for index in qc_risk_indexes(pairs, patterns, memory, track, listening):
             flags.setdefault(index, []).append("risk_match")
+        if flash:
+            for index in listening.get("tracks", {}).get(track, {}).get("indexes", []):
+                flags.setdefault(index, []).append("asr_uncertain")
         plan = build_qc_plan(pairs, qc_tier=args.qc_tier, flags=flags, previous_manifest=previous, file_name=ja.name, args=args)
         if args.qc_tier != "deep" and [i for c in plan[0][1] for i in c.target_indexes] != [p["i"] for p in pairs]:
             raise ValueError("Incomplete full QC coverage")
@@ -439,6 +495,8 @@ def main() -> int:
                 record = {**chunk_summary(chunk), "memory_ids": [h["id"] for h in hints], "pass": phase, "signature": sig, "status": "planned",
                           "cache_path": str(path), "chunk_no": chunk.chunk_no}
                 records.append(record)
+                if flash:
+                    record["level"] = level_for(flags, chunk.target_indexes) if phase == "deep" and flash.budgeted else 0
                 jobs.append((ja.name, chunk, record, path, hints))
     manifest["plan_sha256"] = digest(manifest["files"])
     write_json(plan_path, manifest)
@@ -449,7 +507,10 @@ def main() -> int:
         raise SystemExit("No QC targets for this tier. A deep-only run cannot certify full coverage.")
     marker = Path(str(out) + ".status.json")
     write_json(marker, {"status": "running"})
-    for name, chunk, record, cache, hints in tqdm(jobs, unit="chunk"):
+    if flash:
+        run_flash_jobs(jobs, flash, args, context, report)
+        jobs = []
+    for name, chunk, record, cache, hints in tqdm(jobs, unit="chunk", disable=bool(flash)):
         sig, phase = record["signature"], record["pass"]
         issues = load_cached_chunk(cache, sig, chunk.target_indexes, phase) if args.resume and not args.force else None
         if issues is None:

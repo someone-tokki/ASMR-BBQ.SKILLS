@@ -45,7 +45,7 @@
 
 1. 运行 `scripts/resolve_project_context.py "/path/to/source_or_audio_root" --mkdir --json`，确定 `WORK_ID`、`PROJECT_ROOT`、`SOURCE_PROJECT_DIR`、`FINAL_SUBTITLE_DIR` 和 `SOURCE_AUDIO_DIR`。
 2. 在不提问的情况下完成只读发现：`scan_audio_scope.py`（所有目录/文件）、已有字幕盘点、`select_asr_audio_source.py`（音源候选）、必要时 DLsite 元数据获取，以及 `check_environment.py`（不安装、不启动服务）。不要只看主线编号决定跳过文件。
-3. 读取 `docs/preflight_confirmation.md`，将扫描结果和所有选择汇总为一张一次性确认单：范围、质量、ASR、翻译模型、QC 模型、输出格式、WAV-only 偏好。此时才询问用户。
+3. 按 [开工确认](preflight_confirmation.md) 运行 `render_preflight_questionnaire.py`，原样展示生成的七项配置菜单。第 2 项选择精度模式（含 Flash），第 3 项单独选择复合 ASR，第 5 项选择 Flash 疑难句推理。保留已确认的选择，只补问缺项。
 4. 收到确认单后，新跑 ASR 时运行 `resolve_wav_only_asr_tracks.py` 并传入 `audio_source_report.json`；它先自动选用跨目录匹配到的安全原生 MP3。若报告最终存在 WAV-only 轨道，直接应用用户已确认的临时双声道 MP3 缓存或原始 WAV 偏好；只有该偏好缺失或矛盾时才补问。
 6. 读取 `docs/asmr_translation_corpus.md`，再按任务读取它指向的 reference。
 7. 按路线读取有台本或无台本 workflow。

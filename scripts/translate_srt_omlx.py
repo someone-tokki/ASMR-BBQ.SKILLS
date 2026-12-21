@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from tqdm import tqdm
+from flash import Flash, split_request
 
 from chat_provider import extract_json_array, post_json, retry_response
 from subtitle_prompts import TRANSLATE_PROMPT as SYSTEM_PROMPT, TRANSLATE_VERSION as PROMPT_VERSION
@@ -112,6 +113,7 @@ def translate_chunk(
     timeout: int,
     reasoning_token_budget: int,
     hints=(),
+    flash=None,
 ) -> tuple[dict[int, str], dict[int, list[str]]]:
     user_payload = json.dumps(
         {
@@ -120,7 +122,7 @@ def translate_chunk(
             "context_after": context_after,
         },
         ensure_ascii=False,
-        indent=2,
+        **({"separators": (",", ":")} if flash else {"indent": 2}),
     )
     payload = {
         "model": model,
@@ -144,7 +146,11 @@ def translate_chunk(
         "max_tokens": max(1200, reasoning_token_budget, sum(len(item["text"]) for item in items) * 4 + 600),
         "chat_template_kwargs": {"enable_thinking": False},
     }
-    data = post_json(url, api_key, payload, timeout)
+    if flash:
+        payload["max_tokens"] = max(384, sum(len(x["text"]) * 3 + 40 for x in items) + 160)
+        data = flash.request(post_json, url, api_key, payload, timeout, "translate")
+    else:
+        data = post_json(url, api_key, payload, timeout)
     content = data["choices"][0]["message"].get("content", "")
     translated = extract_json_array(content)
     return validated_translation(translated, [item["i"] for item in items])
@@ -264,6 +270,10 @@ def main() -> int:
         hard_chars=args.hard_chars, halo=max(args.context_before, args.context_after))
     settings = {key: getattr(args, key) for key in [*PRESETS[args.preset], "model", "base_url", "reasoning_token_budget"]}
     settings.update(prompt=digest(SYSTEM_PROMPT), input_sha256=src_hash)
+    policy = profile["stages"]["translate"].get("flash")
+    flash = Flash(policy, Path(args.project_root)) if policy else None
+    if flash:
+        settings["flash"] = policy
     track = src.name.removesuffix(".ja.asr.srt")
     memory = memory_for(Path(args.project_root), profile["stages"]["translate"])
     memory_key = memory.signature("\n".join(c.content for c in cues), track)
@@ -304,9 +314,17 @@ def main() -> int:
             values, tags = cached
             record["status"] = "cached"
         else:
-            values, tags = retry_response(lambda: translate_chunk(
-                chunk.items, before, after, url=args.base_url + "/chat/completions", api_key=args.api_key,
-                model=args.model, timeout=args.timeout, reasoning_token_budget=args.reasoning_token_budget, hints=hints))
+            def translate(items, left, right):
+                return translate_chunk(items, left, right, url=args.base_url + "/chat/completions",
+                                       api_key=args.api_key, model=args.model, timeout=args.timeout,
+                                       reasoning_token_budget=args.reasoning_token_budget, hints=hints, flash=flash)
+            if flash:
+                values, tags = {}, {}
+                for result, labels in split_request(translate, chunk.items, before, after):
+                    values.update(result)
+                    tags.update(labels)
+            else:
+                values, tags = retry_response(lambda: translate(chunk.items, before, after))
             rows = [{"i": i, "zh": text, "flags": tags.get(i, [])} for i, text in values.items()]
             validated_translation(rows, chunk.target_indexes)
             write_json(cache, {"signature": record["signature"], "status": "ok", "rows": rows, "sha256": digest(rows)})

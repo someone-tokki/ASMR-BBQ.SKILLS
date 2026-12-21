@@ -44,75 +44,20 @@ python scripts/resolve_wav_only_asr_tracks.py \
 
 报告会先跨目录匹配同名且时长相符的原生 MP3。即使用户选择的是 WAV 目录作为翻译范围，只要没有明确指定 WAV 必须作为 ASR 音源，就自动用这个匹配 MP3 做 ASR；最终字幕仍映射回用户选择的曲目。`native_mp3_tracks` 保持直接作为 MP3 输入。只有匹配后仍为 `wav_only_choice_required=true` 时，才就 `wav_only_tracks` 追加提问；已有可用 `.ja.asr.srt` 的复用路线不运行该检查。
 
-## 一次性询问模板
+## 开工配置菜单
 
-向用户展示：
+以本次生成的 `preflight_questionnaire.md` 为准。对话中原样展示这份菜单，命令行 `run --interactive` 也会打印同一份内容。保留用户已确认的选择，仅补问缺失或冲突的内容。请勿把菜单示例当成授权。
 
-```text
-扫描已完成。下面是一张开工确认单；请一次性逐项回复。此后我会直接按确认项执行，不会再把范围、模型或 WAV 转码拆成多轮询问。即使 ASR、翻译、QC 准备用同一个模型，也请分别写出三项，避免我擅自沿用模型。
+| 菜单 | 对话选择 | `answers.template.json` 副本中的字段 |
+| --- | --- | --- |
+| 2 精度 | Flash，主译和全量轻检关闭思考 | `quality_mode` 填 `flash`。翻译与质检均使用 HTTP，质检选 `two-pass` |
+| 3 识别 | 开启复合 ASR，自动判断哪些片段需复听 | `composite_asr.enabled` 填 `true`，同一对象内填写 `backend`、`model`、`base_url` 和 `max_seconds`。原生后端地址留空，每轨默认 120 秒 |
+| 5 质检 | 疑难句允许有限推理 | 仅限 Flash，`flash_reasoning` 填 `budget`。需质检服务支持独立思考预算和用量统计 |
+| 7 音源 | 仅剩 WAV 时的选择 | 答案文件填 `wav_only_strategy`，确认记录对应 `wav_only_asr_strategy` |
 
-1. 本轮翻译范围
-我在音声作品目录下发现这些音频文件夹：
+仅选择 Flash 时，复合 ASR 保持关闭，疑难句推理保持 `off`。复合 ASR 与精度模式独立，需能定位原音。用户已选择开启却缺少第二模型或后端时，保留开启意向并补问。已确认的项目继续使用原确认单。
 
-[1] <folder> | <N> files | <duration or unknown> | <tags>
-[2] <folder> | <N> files | <duration or unknown> | <tags>
-
-请选择本轮要翻译哪些文件夹：
-- 全部
-- 指定编号/文件夹名
-- 指定具体音频文件
-
-说明：试听、DLC、EX、bonus、特典不会被默认歧视或跳过；但本轮必须由你确认范围。无 SE 文件夹只作为 ASR 来源优先候选，不代表只翻无 SE。
-
-2. 精度模式
-- draft：最快，适合先出粗稿
-- standard：日常默认，dynamic chunk + two-pass QC
-- premium：更慢，更小 chunk，更强 QC
-
-建议：standard。
-
-3. ASR
-- 复用已有 .ja.asr.srt
-- local platform /audio/transcriptions
-- local-asr-api
-- Python Whisper
-- 受控 setup
-
-建议：已有 ASR 时先复用；否则 large-v3。
-
-4. ASR 音频准备偏好（在本次确认单中一次确认）
-
-- 已发现的原生 MP3 候选：`<MP3 candidates or none>`。
-- 请预先选择：若你最终选中的轨道在跨目录匹配后仍只有 WAV，使用 `转临时 MP3` 还是 `直接使用 WAV`？这个选择只会用于真正 WAV-only 的轨道。
-- 若最终选中轨道能匹配到安全原生 MP3，或复用已有 `.ja.asr.srt`，此选择自动记为“不适用”，不会再追问。
-
-本轮以下轨道只有 WAV，没有可安全使用的 MP3：
-
-`<track list from wav_only_asr_report.json>`
-
-- 转临时 MP3：只转换列出的 WAV-only 轨道；保留左右声道，成功后清理缓存。
-- 直接使用 WAV：不做有损转换。
-
-本篇或其他目录中已经有可靠、同轨且时长匹配的 MP3 时，会自动直接使用 MP3，并明确告知这一结果；不会询问 WAV 转码，也不会重新转换。
-
-5. 翻译模型与调用路线
-建议：批量翻译优先使用非 reasoning instruct/chat 模型，例如 `Qwen2.5-32B-Instruct-GGUF-Q4_K_M` 或其他已验证的快速日译中模型。若当前 agent 可见合适的字幕翻译 MCP，可选择“指定 MCP server/tool → 该工具配置的模型”；MCP 负责自身凭据，不向 agent 暴露 Key，agent 仍须完成本项目 preflight。若用户选择 Qwen3.x/reasoning/未知模型，先跑行为探测确认 no-thinking、速度和 JSON 稳定性。
-
-6. QC 模型与调用路线
-建议：standard 可用较快模型，premium 用强模型。若选择 MCP，使用其明确的字幕 QC 工具生成候选报告，绝不直接改字幕；无论第几轮 QC，都必须调用已确认的模型/MCP 工具，不用 agent 自审替代。
-
-7. 输出格式
-- vtt
-- srt
-- both
-
-建议：vtt。
-
-你可以直接回复类似：
-“范围：翻 1 和 3；质量：standard；ASR：复用已有 / large-v3；翻译模型：27b；QC 模型：27b；输出：vtt；若实际 WAV-only：转临时 MP3”
-
-用户只回复部分项目时，保留已经确认的项目，明确列出其余未确认项目并停在这里；不得用推荐值补齐后开跑。只有用户没有填写 WAV 偏好，而选中范围又在解析后确实包含 WAV-only 轨道时，才允许为这个缺项补问一次。
-```
+翻译和质检分别确认模型、后端和地址。非 Flash 模式也可选可用的 MCP 工具，指定服务、工具和实际模型。凭据留在对应服务中。质检生成候选报告，仍需审核后再应用。详见 [Flash 和复合 ASR](flash.md)。
 
 ## 确认与实际调用
 
@@ -220,6 +165,7 @@ python scripts/prepare_model_stage.py "$PROJECT_ROOT" translate --previous-stage
 | mode | chunk preset | QC tier | 适用 |
 | --- | --- | --- | --- |
 | draft | turbo | two-pass | 先出粗稿，可明确停用 QC |
+| flash | fast | two-pass | HTTP 批量短句及分级复核，详见 [Flash 与复合 ASR](flash.md) |
 | standard | fast | two-pass | 日常默认 |
 | premium | safe | two-pass | 精品精修 |
 | polish | safe | two-pass | 复用已有 ASR/翻译继续精修 |

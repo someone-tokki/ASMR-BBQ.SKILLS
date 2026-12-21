@@ -54,7 +54,10 @@ def track_plan(root, state):
         if not reuse and track["extension"] in {".wav", ".wave"}:
             row["wav_strategy"] = profile["asr_audio_preparation"]["wav_only_strategy"]
         rows.append(row)
-    return {"stages": stages, "tracks": rows}
+    plan = {"stages": stages, "tracks": rows}
+    if profile.get("composite_asr"):
+        plan["composite_asr"] = profile["composite_asr"]
+    return plan
 
 
 def inspect_project(root, *, fast=False):
@@ -112,6 +115,13 @@ def inspect_project(root, *, fast=False):
     if journal.exists():
         state.update(next="apply", reason="interrupted_apply", qc="recovering")
         return state
+    listening = None
+    if profile.get("composite_asr"):
+        listening = listening_report(root, ja_files, profile, fast=fast)
+        state["composite_asr"] = listening["composite_asr"]
+        if state["composite_asr"]["status"] != "complete":
+            state["next"] = "composite-asr"
+            return state
     unverified, outdated = [], []
     target = profile["stages"]["translate"]
     memory = memory_for(root, target)
@@ -131,6 +141,7 @@ def inspect_project(root, *, fast=False):
                  or manifest.get("preset") != profile.get("chunk_preset")
                  or manifest.get("prompt_version") != TRANSLATE_VERSION
                  or settings.get("prompt") != digest(TRANSLATE_PROMPT)
+                 or settings.get("flash") != target.get("flash")
                  or manifest.get("memory") != memory.signature("\n".join(c.content for c in checked_srt(src)), stem))
         if stale:
             if file_digest(p) != manifest.get("output_sha256"):
@@ -158,7 +169,7 @@ def inspect_project(root, *, fast=False):
         state.update(validation="errors", next="Repair JA/ZH alignment")
         return state
     inputs = hashes(ja_files + zh_files)
-    listening = listening_report(root, ja_files)
+    listening = listening or listening_report(root, ja_files)
     state.update(listening_count=listening["count"], stale_evidence=listening["stale"])
     token = checks_key(inputs, listening)
     state["checks_token"] = token
@@ -237,7 +248,7 @@ def proof(root):
 def status(root, *, fast=False):
     state = inspect_project(root, fast=fast)
     next_step = state["next"]
-    known = {"init", "asr", "translate", "validate", "confirm-translation", "qc", "review",
+    known = {"init", "asr", "composite-asr", "translate", "validate", "confirm-translation", "qc", "review",
              "apply", "export", "learning", "done"}
     action = next_step if next_step in known else "blocked"
     state.update(action=action, requires_confirmation=action in {

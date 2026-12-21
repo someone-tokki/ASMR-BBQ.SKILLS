@@ -39,6 +39,8 @@ def path_for(project_root: Path, requested: str, name: str) -> Path:
 
 
 def folder_lines(scope: dict[str, Any]) -> list[str]:
+    if scope.get("audio_file_count") == 0:
+        return ["- 未发现原始音频。已有完整日文转写时可选择复用。"]
     folders = scope.get("folders", [])
     if not isinstance(folders, list) or not folders:
         return ["- 未发现可选文件夹；请先修复或重跑 audio_scope_report.json。"]
@@ -78,12 +80,28 @@ def render(project_root: Path, source_root: Path, scope: dict[str, Any], source:
             recommendation_lines.append(f"- 推荐 ASR 候选：{item.get('path', '')}（requires_review={item.get('requires_review', False)}）")
     recommendation_lines.extend(f"- {note}" for note in source_notes[:3])
 
+    no_audio = scope.get("audio_file_count") == 0
+    if no_audio:
+        asr_options = [
+            "- **主 ASR** 有完整日文稿时选复用（`reuse_existing`）。如需新转写，请补充原音后重新扫描。",
+            "- **复合 ASR 自动判断**（`composite_asr.enabled`）缺少原音，本次不可用，保持关闭（`false`）。",
+        ]
+        example_asr = "复用已有日文稿，复合 ASR 关"
+    else:
+        asr_options = [
+            "- **主 ASR** 复用已有日文稿（`reuse_existing`），或填写新转写的后端、模型和 API 地址（如适用）。",
+            "- **复合 ASR 自动判断**（`composite_asr.enabled`）所有模式都可选，默认关（`false`）。",
+            "  - 开（`true`）时只复听疑似漏句、重复或声道异常的片段。仅生成候选，保留主稿和时间轴。",
+            "  - 请填不同的第二模型、后端和每轨复听上限（`max_seconds`，默认 120 秒，左右声道分别累计）。",
+            "  - 可选 `mlx_whisper`（Apple 芯片 Mac）、`faster-whisper`（如 Windows）、`python-whisper` 或 `local-asr-api`（需本机回环地址）。",
+        ]
+        example_asr = "主 ASR 用 [后端、模型、地址]，复合 ASR 开，复听用 [后端、第二模型、可选本机地址]，每轨 120 秒"
     return "\n".join(
         [
             "<!-- ASMR-PREFLIGHT v1 required-items: " + ",".join(REQUIRED_ITEMS) + " -->",
-            "# ASMR 字幕开工确认单（必须一次性逐项确认）",
+            "# ASMR 字幕开工确认单",
             "",
-            "扫描已完成。请一次性回复以下七项；未确认前不得开始 ASR、翻译或 QC 模型调用。",
+            "请一次回复以下七项。确认前不会调用模型。Flash 和复合 ASR 可独立选择。",
             "",
             "## 扫描结果",
             *folder_lines(scope),
@@ -91,27 +109,46 @@ def render(project_root: Path, source_root: Path, scope: dict[str, Any], source:
             *recommendation_lines,
             "",
             "## 1. 翻译范围（scope）",
-            "请选择：全部 / 指定文件夹编号或名称 / 指定具体音频文件。试听、DLC、EX、bonus 不会被自动跳过。",
+            ("复用已有日文稿时选择全部（`all`）。" if no_audio else
+             "选择全部、文件夹编号或名称、具体音频文件。试听、DLC、EX 和 bonus 不会被自动跳过。"),
             "",
             "## 2. 精度模式（quality_mode）",
-            "请选择：draft（最快粗稿）/ standard（推荐，two-pass QC）/ premium（更严格）/ polish（复用成果精修）。",
+            "- `standard` 日常推荐，动态分块和两轮质检。",
+            "- **Flash**（`flash`）批量翻译短句，主译和全量轻检关闭思考。疑难句推理在第 5 项选择。",
+            "- `draft` 先出粗稿，可明确关闭质检。",
+            "- `premium` 更小分块，细致复核。",
+            "- `polish` 复用已有转写或译稿继续精修。",
             "",
-            "## 3. ASR（asr）",
-            "请分别确认：复用已有 ASR 或新建 ASR；backend、base URL（如适用）与模型。默认只是一项建议，不构成确认。",
+            "## 3. 语音识别（asr）",
+            *asr_options,
             "",
             "## 4. 翻译（translate）",
-            "请分别确认：backend、base URL（如适用）与 chat 模型；不得从 ASR 自动沿用。",
+            "请指定翻译后端、模型和服务地址。Flash 的翻译和质检都需要 HTTP，其他模式也可指定 MCP 工具和模型。",
             "",
-            "## 5. QC（qc）",
-            "请独立确认 QC 的 backend、base URL（如适用）、模型及等级。启用时默认 two-pass，只有 draft 可明确填写 off。",
+            "## 5. 质检（qc）",
+            "- 请单独指定质检后端、模型、服务地址或工具及等级。默认两轮（`two-pass`），Flash 必须两轮。仅 `draft` 可选停用质检。",
+            "- **Flash 疑难句推理**（`flash_reasoning`）",
+            "  - `off` 默认关闭，深检也不思考。",
+            "  - `budget` 有限推理。仅对指代、角色或上下文有歧义的深检请求分配 256 或 768 个推理 token。需质检服务支持 `thinking_budget` 和推理用量统计。",
             "",
             "## 6. 输出格式（output_format）",
-            "请选择：vtt / srt / both。",
+            "选择 `vtt`、`srt` 或 `both`（两种都要）。",
             "",
             "## 7. 条件性 WAV-only 策略（wav_only_asr_strategy）",
-            "若选中轨道最终没有安全的原生 MP3：请选择 `转临时 MP3`（mp3_cache）或 `直接使用 WAV`（original_wav）。若本次不适用，会记录为 not_applicable，不会另行追问。",
+            ("复用日文稿时不适用。" if no_audio else
+             "若没有可用的原生 MP3，选直接使用 WAV（`original_wav`）或转临时 MP3（`mp3_cache`）。复用日文稿或已有匹配 MP3 时不适用。"),
             "",
-            "可直接回复：`范围：全部；质量：standard；ASR：…；翻译：…；QC：…；输出：vtt；WAV-only：original_wav`。",
+            "## 对话回复示例（请替换方括号里的内容）",
+            "```text",
+            "1. 全部",
+            "2. Flash，主译关闭思考",
+            f"3. {example_asr}",
+            "4. 翻译用 [HTTP 后端、模型、地址]",
+            "5. 质检用 [HTTP 后端、模型、地址]，两轮，疑难句允许有限推理（budget）",
+            "6. vtt",
+            "7. 不适用" if no_audio else "7. 直接使用 WAV",
+            "```",
+            "日常流程可选 standard，省略复合 ASR 和疑难句推理，其他项目照常填写。",
             "",
         ]
     )

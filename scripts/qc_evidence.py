@@ -12,7 +12,7 @@ def optional(path):
     return read_json(path) if path.is_file() else {}
 
 
-def listening_report(root: Path, ja_files):
+def listening_report(root: Path, ja_files, profile=None, *, fast=False):
     script = optional(root / "asr_vs_script_report.json")
     manifests = {p: optional(p / "asr_manifest.json").get("entries", {}) for p in {f.parent for f in ja_files}}
     result = {"version": 1, "tracks": {}, "stale": [], "count": 0}
@@ -72,4 +72,28 @@ def listening_report(root: Path, ja_files):
             result["tracks"][stem] = {"ja_sha256": signature, "indexes": sorted(indexes),
                                       "items": sorted(items, key=lambda x: x["start"])}
             result["count"] += len(items)
+    if profile and profile.get("composite_asr"):
+        from composite_asr import verified
+        report = verified(root, profile, ja_files, result, fast=fast)
+        if report is None:
+            result["composite_asr"] = {"status": "pending"}
+            return result
+        pending = 0
+        for stem, track in report["tracks"].items():
+            for window in track["windows"]:
+                if window["decision"] == "agreement":
+                    continue
+                entry = result["tracks"].setdefault(stem, {
+                    "ja_sha256": report["inputs"]["ja"][stem + ".ja.asr.srt"], "indexes": [], "items": []})
+                entry["items"].append({"reason": "composite_asr", **window})
+                entry["indexes"] = sorted(set(entry["indexes"]).union(window["indexes"]))
+                pending += 1
+        for entry in result["tracks"].values():
+            entry["items"].sort(key=lambda item: item["start"])
+        result["count"] += pending
+        result["composite_asr"] = {"status": "complete", "review_windows": pending,
+                                   "secondary_seconds": round(sum(t["seconds"] for t in report["tracks"].values()), 3),
+                                   "report": "composite_asr/report.json", "sha256": report["sha256"]}
+        if pending:
+            result["composite_asr"]["review_note"] = "请复听候选区间，分辨台词、呼吸和音效。日文主稿未改动。"
     return result

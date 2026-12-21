@@ -137,6 +137,10 @@ def merge_run_profile(profile: dict[str, Any], run_profile: dict[str, Any]) -> d
         if not source:
             continue
         stage_data = target.setdefault(stage_name, {})
+        if "flash" in source:
+            stage_data["flash"] = source["flash"]
+        else:
+            stage_data.pop("flash", None)
         if (stage_name != "asr" and any(source.get(key, stage_data.get(key)) != stage_data.get(key)
                                        for key in ("model", "backend", "base_url", "interface"))
                 and not source.get("model_class")):

@@ -37,6 +37,10 @@ python scripts/asmr_subtitle.py resume "$WORK_DIR"
 
 默认每次 `resume` 推进一个阶段。如需连续完成已确认的自动步骤，用 `resume "$WORK_DIR" --until-review`。遇到审核、应用修订、交付或学习选择时会停下。`status` 只读，`status "$WORK_DIR" --fast` 省略原始音频的内容校验。单项工具用法见[共享执行步骤](docs/workflow_common.md)。
 
+## Flash 和复合 ASR
+
+在开工确认单中选择 `flash` 可启用批量短句翻译和两轮质检。复合 ASR 在所有模式中单独开启，只用第二模型复听疑点，保留日文主稿。配置与跨平台后端见 [Flash 与复合 ASR](docs/flash.md)。
+
 ## 自动检索记忆
 
 翻译和 QC 逐块查询日文、中文及上下文。同一条规则优先使用本作设定，其次是个人长期库，最后是包内基础库。个人库仍保存在使用者目录，升级 Skill 不会覆盖它。通过本机回环地址运行时可使用三层提示，远程 HTTP 只附加内置提示。MCP 仍需手工交接。

@@ -15,13 +15,14 @@ from workflow_policy import resolve_qc_tier
 
 
 PROFILE_NAME = "run_profile.json"
-QUALITY_MODES = {"draft", "standard", "premium", "polish"}
+QUALITY_MODES = {"draft", "standard", "premium", "polish", "flash"}
 OUTPUT_FORMATS = {"vtt", "srt", "both"}
 CHUNK_PRESETS = {"safe", "fast", "turbo"}
 QC_TIERS = {"off", "light", "standard", "deep", "two-pass"}
 
 WAV_ONLY_ASR_STRATEGIES = {"not_applicable", "mp3_cache", "original_wav"}
 MODE_DEFAULTS = {
+    "flash": {"chunk_preset": "fast", "learning_loop": True},
     "draft": {"chunk_preset": "turbo", "learning_loop": False},
     "standard": {"chunk_preset": "fast", "learning_loop": True},
     "premium": {"chunk_preset": "safe", "learning_loop": True},
@@ -130,6 +131,18 @@ def build_profile(args: argparse.Namespace, existing: dict[str, Any] | None = No
         },
         "notes": split_values(args.note),
     }
+    if args.quality_mode == "flash":
+        profile["stages"]["translate"]["flash"] = {"version": 1, "reasoning": "off"}
+        profile["stages"]["qc"]["flash"] = {"version": 1, "reasoning": args.flash_reasoning}
+    elif args.flash_reasoning != "off":
+        raise SystemExit("--flash-reasoning requires flash mode")
+    if args.secondary_asr_backend:
+        profile["composite_asr"] = {
+            "backend": args.secondary_asr_backend, "model": args.secondary_asr_model.strip(),
+            "base_url": args.secondary_asr_base_url.rstrip("/"), "max_seconds": args.secondary_asr_max_seconds,
+        }
+    elif args.secondary_asr_model or args.secondary_asr_base_url:
+        raise SystemExit("Secondary ASR requires --secondary-asr-backend")
     for name in ("translate", "qc"):
         if profile["stages"][name]["backend"] == "mcp":
             profile["stages"][name].update(tool=getattr(args, name + "_tool", ""), base_url="")
@@ -152,6 +165,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Create a confirmed or proposed ASMR subtitle run_profile.json.")
     parser.add_argument("project_root")
     parser.add_argument("--quality-mode", default="standard", choices=sorted(QUALITY_MODES))
+    parser.add_argument("--flash-reasoning", choices=["off", "budget"], default="off",
+                        help="Use budget only for a QC server supporting thinking_budget.")
+    parser.add_argument("--secondary-asr-backend", choices=["local-asr-api", "python-whisper", "mlx_whisper", "faster-whisper"])
+    parser.add_argument("--secondary-asr-model", default="")
+    parser.add_argument("--secondary-asr-base-url", default="")
+    parser.add_argument("--secondary-asr-max-seconds", type=int, default=120)
     parser.add_argument("--scope", default="ask", choices=["ask", "all", "selected_dirs", "selected_files"])
     parser.add_argument("--selected-audio-dir", action="append", default=[])
     parser.add_argument("--selected-audio-file", action="append", default=[])
@@ -180,7 +199,7 @@ def main() -> int:
         "--confirmed-item",
         action="append",
         default=[],
-        choices=sorted(REQUIRED_CONFIRMATION_ITEMS | {"wav_only_asr_strategy"}),
+        choices=sorted(REQUIRED_CONFIRMATION_ITEMS | {"wav_only_asr_strategy", "composite_asr"}),
         help="A choice explicitly confirmed by the user. Repeat for every required item.",
     )
     parser.add_argument("--audio-scope-summary", default="")

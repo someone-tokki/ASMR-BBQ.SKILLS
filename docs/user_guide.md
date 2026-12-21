@@ -61,7 +61,7 @@
 正式 ASR、翻译、QC 前，Skill 会做 Preflight，确认：
 
 - 本轮翻译哪些音频文件夹或具体文件。
-- 质量模式：`draft`、`standard`、`premium` 或 `polish`。
+- 质量模式可选 `draft`、`flash`、`standard`、`premium` 或 `polish`。
 - ASR、翻译、QC 分别用什么 backend/base URL/model。
 - 是否复用已有 `.ja.asr.srt`。
 - 最终输出 `vtt`、`srt` 还是 `both`。
@@ -73,6 +73,7 @@
 常用质量模式：
 
 - `draft` 适合先出粗稿。默认保留两轮 QC，只有在确认单中明确关闭才跳过模型质检。
+- `flash` 适合大量短对白，压缩请求并合并小段深检。所有模式都可单独启用[复合 ASR 自动复听](flash.md)。
 - `standard`：日常默认，dynamic chunk + two-pass QC。
 - `premium`：更慢，更小 chunk，更强 QC。
 - `polish`：复用已有 ASR/翻译，只做后续精修。

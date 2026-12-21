@@ -132,7 +132,7 @@ DLsite 音声自带字幕常见格式是 WebVTT。默认最终导出格式按 `.
    python scripts/check_preflight.py "$PROJECT_ROOT" --stage qc
    ```
 
-   质量模式映射：`draft -> turbo` 粗烤，`standard -> fast + two-pass QC`，`premium -> safe + two-pass QC`，`polish -> safe + two-pass QC`。
+   质量模式映射包括 `draft -> turbo` 粗烤，`flash` 和 `standard` 使用 fast 与两轮质检，`premium` 和 `polish` 使用 safe 与两轮质检。选择 [Flash 或复合 ASR](flash.md) 时用统一入口执行。复合 ASR 在主轴确认后、翻译前自动分流。
 
 1. 盘点音频和元信息
 

@@ -21,6 +21,7 @@ Use this skill to run an agent-led Japanese ASMR subtitle workflow. The agent is
 4. For platform/backend decisions, read `docs/platform_compatibility.md`.
 5. Before any production ASR, translation, or QC model call, read `docs/preflight_confirmation.md`.
 6. For stereo/multi-speaker ASMR ASR gap recovery, read `docs/channel_recovery.md`.
+   For Flash or automatic secondary recognition (复合 ASR), also read `docs/flash.md`. Use the unified CLI so detection runs before translation. Confirm the two choices independently and preserve the approved primary transcript.
 7. When the user asks what this Skill can do or how to request work, refer them to `docs/user_guide.md`.
 8. For long-running repository work inside this development repo, append concise recovery notes to `docs/implementation_log.md`. This log is development-only and should not be copied into a packaged Skill unless explicitly requested.
 
@@ -149,6 +150,8 @@ Before starting production ASR, translation, or QC model calls, the agent must c
 
 **Every-task question set:** the single questionnaire must cover: (1) translation scope, (2) quality mode, (3) ASR backend/base URL/model and reuse versus new ASR, (4) translation backend/base URL/model, (5) QC backend/base URL/model, (6) output format, and (7) conditional WAV preference. When a suitable MCP tool is available, present `mcp` as a translation/QC route alongside direct backends; identify the server/tool and its configured provider/model only when that information is available. State the scan findings next to each proposal, including discovered folders, existing ASR, reachable backends and MCP tools, and native MP3 candidates. WAV preparation is a conditional choice, but never a later follow-up: ask the user to choose a standing preference for any truly WAV-only selected tracks; if the selected scope later resolves to a safe native MP3 or reused ASR, explicitly record that the preference was not needed. Defaults may be proposed, but none of these decisions may be silently assumed.
 
+**Startup menu:** Show Flash under quality (2), optional automatic secondary recognition under ASR (3), and Flash reasoning under QC (5). Read “使用 Flash，开启复合 ASR，主译关闭思考，疑难句允许有限推理” as `quality_mode=flash`, `composite_asr.enabled=true`, and `flash_reasoning=budget`. Translation and light QC stay non-thinking. Ask only for missing details, including the distinct second model and backend when enabled. Flash alone leaves both optional settings off. See [the menu mapping](docs/preflight_confirmation.md).
+
 The agent must:
 
 1. Complete `scan_audio_scope.py`, `select_asr_audio_source.py`, existing-subtitle discovery, and `check_environment.py` in read-only mode.
@@ -165,6 +168,7 @@ Production ASR, translation, and QC scripts require `--project-root "$PROJECT_RO
 Quality mode mapping:
 
 - `draft` uses the `turbo` translation preset. Enabled QC defaults to `two-pass`. Only an explicitly disabled QC backend permits `off` in this mode.
+- `flash` uses `fast`, HTTP chat and full two-pass QC. Keep reasoning off for translation and light QC. Use metered deep reasoning only when explicitly selected. See `docs/flash.md` for the structured probe, limits, and local secondary ASR.
 - `standard`: `fast` translation preset, QC tier `two-pass`, normal recommended route.
 - `premium`: `safe` translation preset, QC tier `two-pass`, slower and stricter.
 - `polish`: `safe` translation preset, QC tier `two-pass`, reuse existing ASR/translation when possible.

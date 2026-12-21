@@ -55,7 +55,18 @@ class PreflightGateTests(unittest.TestCase):
         content = self.questionnaire.read_text(encoding="utf-8")
         for item in REQUIRED_ITEMS:
             self.assertIn(item, content)
-        self.assertIn("## 7.", content)
+        headings = [line for line in content.splitlines() if line.startswith("## ") and line[3].isdigit()]
+        self.assertEqual(len(headings), len(REQUIRED_ITEMS))
+        for index, (item, line) in enumerate(zip(REQUIRED_ITEMS, headings), 1):
+            self.assertTrue(line.startswith(f"## {index}. "))
+            self.assertIn(f"（{item}）", line)
+
+    def test_subtitle_only_menu_keeps_secondary_asr_off(self) -> None:
+        menu = render(self.root, self.source, {"audio_file_count": 0}, {}, {})
+        self.assertIn("缺少原音，本次不可用", menu)
+        self.assertIn("复用已有日文稿，复合 ASR 关", menu)
+        self.assertNotIn("复合 ASR 开", menu)
+        self.assertIn("7. 不适用", menu)
 
     def test_valid_questionnaire_allows_preflight(self) -> None:
         self.assertEqual(validate(self.profile(), "asr"), [])

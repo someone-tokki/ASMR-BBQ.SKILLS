@@ -1,4 +1,4 @@
 interface:
   display_name: "ASMR Subtitle Translator"
   short_description: "Agent workflow for Japanese ASMR subtitles"
-  default_prompt: "Use $asmr-subtitle-translator to translate and QC this Japanese ASMR subtitle project."
+  default_prompt: "请用 $asmr-subtitle-translator 扫描日语 ASMR 工程，展示含 Flash、复合 ASR 和疑难句推理选项的开工配置菜单，等我确认后再转写、翻译和质检。"

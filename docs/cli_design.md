@@ -17,7 +17,9 @@ python scripts/asmr_subtitle.py status "$WORK_DIR" --plan
 | 字段 | 填写方式 |
 | --- | --- |
 | `scope` | `all`、`selected_dirs` 或 `selected_files`。后两种分别填写 `selected_audio_dirs` 或 `selected_audio_files` 数组，使用音频扫描报告里的相对路径。`.` 仅选择根目录直属文件 |
-| `quality_mode` | `draft`、`standard`、`premium` 或 `polish`。只有 draft 可以关闭 QC |
+| `quality_mode` | `draft`、`flash`、`standard`、`premium` 或 `polish`。只有 draft 可以关闭 QC |
+| `flash_reasoning` | 默认 `off`。Flash 需要 HTTP 翻译和 two-pass 质检。支持独立预算的质检服务可选 `budget` |
+| `composite_asr` | 默认关闭。确认第二模型后填写后端、模型、本机地址和每轨预算，见[配置示例](flash.md) |
 | `stages.asr` | 复用选 `reuse_existing`。新转写填写 `python-whisper`、`mlx_whisper` 或 `local-asr-api` 及模型。API 须指定确认的 `base_url` |
 | `stages.translate` 和 `stages.qc` | 分别填写 `backend`、`model`、`base_url`。MCP 用 `backend=mcp` 和 `tool`。启用 QC 时 `tier` 默认 `two-pass`，可明确选 `light` 或 `standard`。草稿停用时 `backend` 填 `off` 并清空模型、地址和工具 |
 | `output_format` | `vtt`、`srt` 或 `both` |

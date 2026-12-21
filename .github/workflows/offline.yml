@@ -20,3 +20,25 @@ jobs:
       - run: ffmpeg -version && ffprobe -version
       - run: python -m unittest discover -s tests -v
       - run: python tools/build_skill.py
+  desktop:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest]
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r scripts/requirements.txt
+      - if: runner.os == 'macOS'
+        run: command -v ffmpeg || brew install ffmpeg
+      - if: runner.os == 'Windows'
+        run: if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) { choco install ffmpeg -y --no-progress }
+      - run: ffmpeg -version
+      - run: python -m unittest discover -s tests -p "test_flash.py" -v
+      - run: python tools/build_skill.py

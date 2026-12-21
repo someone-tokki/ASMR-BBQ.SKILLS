@@ -355,7 +355,20 @@ def main() -> int:
             checks.append(Check("models_endpoint", "FAIL", "Could not reach /models.", str(exc)))
             next_actions.append("Start or repair the configured local OpenAI-compatible service, then rerun this stage check.")
 
-        if not args.skip_chat_probe and not any(c.status == "FAIL" for c in checks):
+        flash = profile["stages"][args.stage].get("flash")
+        if flash and not args.skip_chat_probe and not any(c.status == "FAIL" for c in checks):
+            from flash import probe
+            try:
+                metrics = probe(flash, args.stage, target["model"], endpoint(target["base_url"], "/chat/completions"),
+                                args.api_key, args.timeout, args.max_behavior_sec)
+                target["behavior_probe"] = {"verdict": "ok_for_translation", **metrics}
+                unknown = metrics["reasoning_tokens"] is None
+                checks.append(Check("behavior_probe", "WARN" if unknown else "OK",
+                                    "Flash JSON probe passed." + (" Reasoning count unavailable." if unknown else "")))
+            except (RuntimeError, ValueError, OSError, KeyError, IndexError, TypeError, AttributeError) as exc:
+                checks.append(Check("behavior_probe", "FAIL", "Flash structured probe failed.", str(exc)))
+                next_actions.append("Check reasoning controls, response schema and latency before retrying.")
+        elif not args.skip_chat_probe and not any(c.status == "FAIL" for c in checks):
             chat_url = endpoint(str(target["base_url"]), "/chat/completions")
             try:
                 response = request_json(
@@ -395,7 +408,7 @@ def main() -> int:
         require_non_thinking = bool(args.require_non_thinking or target.get("require_non_thinking"))
         if args.stage == "translate" and str(target.get("model_class", "")).startswith("reasoning"):
             require_non_thinking = True
-        if should_probe_behavior and not args.skip_chat_probe and not any(c.status == "FAIL" for c in checks):
+        if not flash and should_probe_behavior and not args.skip_chat_probe and not any(c.status == "FAIL" for c in checks):
             behavior_out = args.behavior_json_out
             if not behavior_out and args.json_out:
                 behavior_out = str(Path(args.json_out).with_suffix(".behavior.json"))

@@ -84,7 +84,7 @@ def validate(profile: dict[str, Any], stage: str) -> list[str]:
                 errors.append("preflight_questionnaire is not an ASMR-PREFLIGHT v1 checklist")
             if digest != questionnaire["sha256"]:
                 errors.append("preflight_questionnaire changed after user confirmation; render and confirm it again")
-    require(profile.get("quality_mode") in {"draft", "standard", "premium", "polish"}, "quality_mode is missing or invalid", errors)
+    require(profile.get("quality_mode") in {"draft", "standard", "premium", "polish", "flash"}, "quality_mode is missing or invalid", errors)
     require(profile.get("output_format") in {"vtt", "srt", "both"}, "output_format is missing or invalid", errors)
     require(profile.get("scope") in {"all", "selected_dirs", "selected_files"}, "scope must be confirmed as all, selected_dirs, or selected_files", errors)
     if profile.get("scope") == "selected_dirs":
@@ -98,6 +98,29 @@ def validate(profile: dict[str, Any], stage: str) -> list[str]:
             errors,
         )
     stages = profile.get("stages", {}) if isinstance(profile.get("stages"), dict) else {}
+    flash = profile.get("quality_mode") == "flash"
+    if not all(isinstance(stages.get(name, {}), dict) for name in MODEL_STAGES):
+        errors.append("Invalid model stage entry")
+        return errors
+    if flash:
+        require(profile.get("version") == 2 and stages.get("qc", {}).get("tier") == "two-pass",
+                "Flash requires a confirmed two-pass QC profile", errors)
+    for role in ("translate", "qc"):
+        entry = stages.get(role, {})
+        if flash:
+            allowed = ["off", "budget"] if role == "qc" else ["off"]
+            require(entry.get("flash") in [{"version": 1, "reasoning": policy} for policy in allowed]
+                    and entry.get("backend") != "mcp", "Flash requires HTTP chat stages and a valid reasoning policy", errors)
+        elif "flash" in entry:
+            errors.append("Flash settings require flash mode")
+    if "composite_asr" in profile:
+        from composite_asr import validate_config
+        require(profile.get("version") == 2 and "composite_asr" in confirmed_items,
+                "Confirm the secondary recognizer and its audio budget", errors)
+        try:
+            validate_config(profile)
+        except ValueError as exc:
+            errors.append(str(exc))
     names = MODEL_STAGES if stage == "all" else {stage}
     preparation = profile.get("asr_audio_preparation", {}) if isinstance(profile.get("asr_audio_preparation"), dict) else {}
     if "asr" in names and preparation.get("wav_only_choice_required") is True:
