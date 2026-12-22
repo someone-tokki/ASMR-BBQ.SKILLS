@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
 from pathlib import Path
 
+import manage_project_config
 import memory_commands
+import prepare_run_profile
 from media_inputs import is_audio
 from qc_evidence import listening_report
-from workflow_planner import directories, proof, status, track_plan
+from asr_resume import accept_asr
+from workflow_planner import AudioDigests, directories, proof, status, track_plan
 from workflow_policy import approval_for, check_reports, hashes, read_if
 from check_preflight import canonical_asr, load_profile, REQUIRED_CONFIRMATION_ITEMS
 from prepare_asr_audio_cache import prepare_file
@@ -22,7 +26,7 @@ from resolve_wav_only_asr_tracks import build_report as map_tracks
 from scan_audio_scope import scan
 from select_asr_audio_source import build_report as select
 from validate_subtitles import check_final_dir
-from workflow_io import digest, file_digest, read_json, visible_files, write_json, write_text_atomic, writer_lock
+from workflow_io import digest, file_digest, read_json, visible_files, write_json, write_text_atomic, workflow_lock
 
 
 def tool(name, *args, optional=False):
@@ -37,15 +41,28 @@ def tool(name, *args, optional=False):
 def init(work):
     context = json.loads(tool("resolve_project_context", work, "--source-project-dir", work, "--mkdir", "--json"))
     root = Path(context["project_root"]).resolve()
-    if not (root / "project_config.json").exists():
-        tool("manage_project_config", "init", root, "--work-id", context["work_id"],
-             "--source-audio-dir", work, "--asr-dir", root / "asr", "--zh-srt-dir", root / "srt_work",
-             "--final-dir", Path(context["final_subtitle_dir"]).resolve())
-    write_json(root / "learning_paths.json", learning_paths(root, create=False))
+    with workflow_lock(root):
+        if not (root / "project_config.json").exists():
+            options = ["init", root, "--work-id", context["work_id"], "--source-audio-dir", work,
+                       "--asr-dir", root / "asr", "--zh-srt-dir", root / "srt_work",
+                       "--final-dir", Path(context["final_subtitle_dir"]).resolve()]
+            manage_project_config.create_config(manage_project_config.parse_args(list(map(str, options))))
+        write_json(root / "learning_paths.json", learning_paths(root, create=False))
     return root
 
 
 def discover(work, root):
+    with workflow_lock(root):
+        text = write_discovery(work, root)
+    print(text)
+    print("请填写 answers.template.json 的副本，确认后将 confirmed 设为 true 并用 run --interactive --answers 提交。")
+    if sys.stdin.isatty():
+        value = input("也可在此输入已填写的 JSON 文件路径，回车退出。 ").strip()
+        if value:
+            confirm(root, Path(value).expanduser(), single=work if work.is_file() else None)
+
+
+def write_discovery(work, root):
     if (root / "run_profile.json").exists() and read_json(root / "run_profile.json").get("confirmed"):
         raise SystemExit("Existing confirmation preserved. Use status or resume. Reconfirm changes with prepare_run_profile.py.")
     inventory = scan(work)
@@ -71,15 +88,22 @@ def discover(work, root):
                    for name in ("asr", "translate", "qc")},
     }
     write_json(root / "answers.template.json", template)
-    print(text)
-    print("请填写 answers.template.json 的副本，确认后将 confirmed 设为 true 并用 run --interactive --answers 提交。")
-    if sys.stdin.isatty():
-        value = input("也可在此输入已填写的 JSON 文件路径，回车退出。 ").strip()
-        if value:
-            confirm(root, Path(value).expanduser())
+    return text
 
 
-def confirm(root, path):
+def confirm(root, path, *, single=None):
+    with workflow_lock(root):
+        if single:
+            scope = read_json(root / "audio_scope_report.json")
+            files = [item["path"] for folder in scope["folders"] for item in folder["files"]]
+            if Path(scope["source_root"]) != single.parent or files != [single.name]:
+                raise SystemExit("Run discovery for this file before confirming it.")
+        if (root / "run_profile.json").exists():
+            raise SystemExit("Run profile exists. Reconfirm changes with prepare_run_profile.py.")
+        save_answers(root, path)
+
+
+def save_answers(root, path):
     answers = read_json(path)
     questions = root / "preflight_questionnaire.md"
     scope_path = root / "audio_scope_report.json"
@@ -146,7 +170,7 @@ def confirm(root, path):
             write_json(wav_path, mapping)
             options.extend(["--wav-only-asr-report", wav_path, "--wav-only-asr-required", "--wav-only-asr-strategy",
                             answers["wav_only_strategy"], "--confirmed-item", "wav_only_asr_strategy"])
-    tool("prepare_run_profile", root, *options)
+    prepare_run_profile.save_profile(prepare_run_profile.parse_args(list(map(str, [root, *options]))))
     print("已保存确认记录。使用 resume 运行下一步。")
 
 
@@ -266,7 +290,7 @@ def archive_review(root):
 
 
 def resume(root, args, state=None):
-    state = state or status(root)
+    state = state or status(root, audio_digest=AudioDigests(root, fresh=args.finalize))
     action = state["next"]
     if state["scope"] != "confirmed":
         raise SystemExit(f"Preflight required. Next step is {action}")
@@ -312,7 +336,7 @@ def resume(root, args, state=None):
                              "Supply paired subtitles or qc_report.json with --accept-mcp-report.")
         switch = ["--no-omlx-switch"] if args.no_omlx_switch else ["--switch-timeout", args.switch_timeout]
         tool("prepare_model_stage", root, action, "--require-non-thinking", *switch,
-             "--json-out", root / f"{action}_stage.json")
+             "--probe-timeout", args.probe_timeout, "--json-out", root / f"{action}_stage.json")
         if action == "translate":
             for name in state["affected_tracks"]:
                 tool("translate_srt_omlx", ja / (name + ".ja.asr.srt"), zh / (name + ".zh.srt"), "--project-root", root)
@@ -360,9 +384,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     memory_commands.add_parser(commands)
-    for action in ("init", "run", "status", "resume"):
+    for action in ("init", "run", "status", "resume", "accept-asr"):
         sub = commands.add_parser(action)
         sub.add_argument("work_dir", type=Path, help="Work directory or a single media file in it")
+        if action == "accept-asr":
+            sub.add_argument("--track", required=True, help="Confirmed output stem without .ja.asr.srt")
+            sub.add_argument("--reason", required=True, help="Why the revised ASR is accepted")
         if action == "status":
             sub.add_argument("--fast", action="store_true", help="Summary without hashing original audio")
             sub.add_argument("--plan", action="store_true", help="Include confirmed per-track inputs, outputs and stages")
@@ -370,6 +397,7 @@ def main():
             sub.add_argument("--interactive", action="store_true", required=True)
             sub.add_argument("--answers", type=Path)
         if action == "resume":
+            sub.add_argument("--probe-timeout", type=float, default=180, help="Seconds for the initial chat warm-up")
             sub.add_argument("--switch-timeout", type=float, default=120, help="Time budget for local oMLX changes in seconds")
             sub.add_argument("--no-omlx-switch", action="store_true", help="Skip explicit oMLX model loading and unloading")
             sub.add_argument("--segment-sec", type=float, default=0)
@@ -382,6 +410,8 @@ def main():
             sub.add_argument("--finalize", action="store_true")
             sub.add_argument("--learning", choices=["agent-assisted", "user-review", "skip"])
     args = parser.parse_args()
+    if args.action == "resume" and (not math.isfinite(args.probe_timeout) or args.probe_timeout <= 0):
+        parser.error("--probe-timeout must be finite and positive")
     source = args.work_dir.expanduser().resolve()
     single = args.action != "memory" and is_audio(source)
     if not source.is_dir() and not single:
@@ -389,12 +419,15 @@ def main():
     work = source.parent if single else source
     root = work / "subtitle_project"
     try:
-        # A folder has one project. A file argument must never resume a sibling's jobs.
-        if single and args.action in {"status", "resume"} and (root / "run_profile.json").exists():
-            profile = load_profile(root)
-            if (Path(profile.get("source_root", "")).resolve() != work
-                    or [t.get("source") for t in profile.get("tracks", [])] != [source.name]):
-                raise SystemExit("Confirmed project scope differs from this file. Check the work directory.")
+        def check_single_scope():
+            if single and (root / "run_profile.json").exists():
+                profile = load_profile(root)
+                if (Path(profile.get("source_root", "")).resolve() != work
+                        or [t.get("source") for t in profile.get("tracks", [])] != [source.name]):
+                    raise SystemExit("Confirmed project scope differs from this file. Check the work directory.")
+
+        if args.action == "status":
+            check_single_scope()
         if args.action == "memory":
             print(json.dumps(memory_commands.execute(root, args), ensure_ascii=False, indent=2))
             return 0
@@ -405,33 +438,35 @@ def main():
             return 0
         if args.action == "run":
             if args.answers:
-                if single:
-                    scope = read_json(root / "audio_scope_report.json")
-                    files = [item["path"] for folder in scope["folders"] for item in folder["files"]]
-                    if Path(scope["source_root"]) != work or files != [source.name]:
-                        raise SystemExit("Run discovery for this file before confirming it.")
-                confirm(root, args.answers)
+                confirm(root, args.answers, single=source if single else None)
             else:
                 discover(source, init(work))
-        if args.action == "resume":
+        if args.action in {"resume", "accept-asr"}:
             if not root.is_dir():
                 raise SystemExit("Initialize the project before resuming")
-            with writer_lock(root / ".workflow.lock", timeout=1):
-                if args.until_review:
+            with workflow_lock(root):
+                check_single_scope()
+                audio_digest = AudioDigests(root, fresh=getattr(args, "finalize", False))
+                if args.action == "accept-asr":
+                    accept_asr(root, directories(root)[0], args.track, args.reason)
+                elif args.until_review:
                     if any((args.apply, args.finalize, args.learning, args.accept_mcp_report, args.archive_review,
                             args.accept_existing_translation)):
                         raise SystemExit("Use a separate resume for explicit decisions")
                     seen = set()
                     while True:
-                        current = status(root)
+                        current = status(root, audio_digest=audio_digest)
                         action = current["action"]
                         if current["requires_confirmation"] or action in seen or action == "done":
                             break
                         seen.add(action)
                         resume(root, args, current)
                 else:
-                    resume(root, args)
-        state = status(root, fast=getattr(args, "fast", False))
+                    resume(root, args, status(root, audio_digest=audio_digest))
+                state = status(root, audio_digest=audio_digest)
+                audio_digest.save()
+        else:
+            state = status(root, fast=getattr(args, "fast", False))
         if args.action == "status" and args.plan:
             state["plan"] = track_plan(root, state)
         print(json.dumps(state, ensure_ascii=False, indent=2))

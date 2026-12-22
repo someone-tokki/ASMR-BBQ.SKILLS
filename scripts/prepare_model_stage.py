@@ -16,6 +16,7 @@ from typing import Any
 import omlx_switch
 from chat_provider import open_request
 from manage_model_profile import confirmed_run, load_effective_profile, merge_run_profile, resolve_stage
+from media_inputs import local_url
 from workflow_io import api_key, now_utc, write_json
 
 
@@ -262,6 +263,7 @@ def main() -> int:
     parser.add_argument("--ignore-run-profile", action="store_false", dest="from_run_profile", help="Do not read run_profile.json.")
     parser.add_argument("--api-key", default="", help="Optional API key for OpenAI-compatible local services.")
     parser.add_argument("--timeout", type=float, default=20.0)
+    parser.add_argument("--probe-timeout", type=float, default=180.0, help="Seconds for the initial chat warm-up")
     parser.add_argument("--switch-timeout", type=float, default=120.0, help="Total seconds for local oMLX unload and load")
     parser.add_argument("--no-omlx-switch", action="store_true", help="Leave model residency entirely to the server")
     parser.add_argument("--skip-api", action="store_true", help="Only resolve config; do not call /models or /chat/completions.")
@@ -276,6 +278,8 @@ def main() -> int:
     args = parser.parse_args()
 
     root = Path(args.project_root)
+    if not math.isfinite(args.probe_timeout) or args.probe_timeout <= 0:
+        parser.error("--probe-timeout must be finite and positive")
     if not math.isfinite(args.switch_timeout) or args.switch_timeout <= 0:
         parser.error("--switch-timeout must be finite and positive")
     run = confirmed_run(root) if args.from_run_profile else None
@@ -382,32 +386,25 @@ def main() -> int:
                 next_actions.append("检查 oMLX 正在处理的请求、固定模型、内存上限及模型管理权限，然后用 resume 重试。")
 
         flash = profile["stages"][args.stage].get("flash")
-        if flash and not args.skip_chat_probe and not any(c.status == "FAIL" for c in checks):
-            from flash import probe
-            try:
-                metrics = probe(flash, args.stage, target["model"], endpoint(target["base_url"], "/chat/completions"),
-                                args.api_key, args.timeout, args.max_behavior_sec)
-                target["behavior_probe"] = {"verdict": "ok_for_translation", **metrics}
-                unknown = metrics["reasoning_tokens"] is None
-                checks.append(Check("behavior_probe", "WARN" if unknown else "OK",
-                                    "Flash JSON probe passed." + (" Reasoning count unavailable." if unknown else "")))
-            except (RuntimeError, ValueError, OSError, KeyError, IndexError, TypeError, AttributeError) as exc:
-                checks.append(Check("behavior_probe", "FAIL", "Flash structured probe failed.", str(exc)))
-                next_actions.append("Check reasoning controls, response schema and latency before retrying.")
-        elif not args.skip_chat_probe and not any(c.status == "FAIL" for c in checks):
+        # Flash measures its own structured probe. Warm up lazy local servers separately.
+        warm_up = not flash or local_url(target["base_url"])
+        if warm_up and not args.skip_chat_probe and not any(c.status == "FAIL" for c in checks):
             chat_url = endpoint(str(target["base_url"]), "/chat/completions")
             try:
+                payload = build_chat_probe(str(target["model"]))
+                if flash and flash["reasoning"] == "budget":
+                    payload["thinking_budget"] = 0
                 response = request_json(
                     chat_url,
                     method="POST",
-                    payload=build_chat_probe(str(target["model"])),
+                    payload=payload,
                     api_key=args.api_key,
-                    timeout=args.timeout,
+                    timeout=args.probe_timeout,
                 )
                 content = response["choices"][0]["message"]["content"]
                 if not isinstance(content, str) or not content.strip():
                     raise ValueError("Empty chat response")
-                checks.append(Check("chat_probe", "OK", "Tiny /chat/completions probe succeeded."))
+                checks.append(Check("chat_probe", "OK", "Chat warm-up succeeded."))
             except urllib.error.HTTPError as exc:
                 detail = http_error_detail(exc)
                 status = "FAIL"
@@ -425,10 +422,27 @@ def main() -> int:
                     reason = "The configured chat endpoint rejected the target model probe."
                 checks.append(Check("chat_probe", status, message, (detail + "\n" if detail else "") + reason))
             except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
-                checks.append(Check("chat_probe", "FAIL", "Could not reach /chat/completions.", str(exc)))
-                next_actions.append("Start or repair the configured chat service before running this stage.")
+                if isinstance(getattr(exc, "reason", exc), TimeoutError):
+                    checks.append(Check("chat_probe", "FAIL", "预热超时，模型可能仍在加载，尚未测量行为。"))
+                    next_actions.append("检查模型加载进度，必要时增加 --probe-timeout 后重试。")
+                else:
+                    checks.append(Check("chat_probe", "FAIL", "Chat warm-up failed.", str(exc)))
+                    next_actions.append("Check the configured chat service before running this stage.")
         elif args.skip_chat_probe:
             checks.append(Check("chat_probe", "WARN", "Skipped /chat/completions probe by request."))
+
+        if flash and not args.skip_chat_probe and not any(c.status == "FAIL" for c in checks):
+            from flash import probe
+            try:
+                metrics = probe(flash, args.stage, target["model"], endpoint(target["base_url"], "/chat/completions"),
+                                args.api_key, args.timeout, args.max_behavior_sec)
+                target["behavior_probe"] = {"verdict": "ok_for_translation", **metrics}
+                unknown = metrics["reasoning_tokens"] is None
+                checks.append(Check("behavior_probe", "WARN" if unknown else "OK",
+                                    "Flash JSON probe passed." + (" Reasoning count unavailable." if unknown else "")))
+            except (RuntimeError, ValueError, OSError, KeyError, IndexError, TypeError, AttributeError) as exc:
+                checks.append(Check("behavior_probe", "FAIL", "Flash structured probe failed.", str(exc)))
+                next_actions.append("Check reasoning controls, response schema and latency before retrying.")
 
         should_probe_behavior = bool(args.probe_behavior or target.get("behavior_probe_required"))
         require_non_thinking = bool(args.require_non_thinking or target.get("require_non_thinking"))

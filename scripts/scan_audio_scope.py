@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from media_inputs import collect_audio, is_video, probe_video, wav_duration
+from workflow_io import workflow_lock, write_json
 
 
 NO_SE_MARKERS = ("no se", "nose", "no_se", "no-se", "無se", "无se", "seなし", "se抜き")
@@ -130,8 +131,8 @@ def main() -> int:
     report = scan(root)
     if args.json_out:
         out = Path(args.json_out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        with workflow_lock(out.parent):
+            write_json(out, report)
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:

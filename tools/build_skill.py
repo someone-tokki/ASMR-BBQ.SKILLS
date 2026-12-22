@@ -16,7 +16,7 @@ from check_environment import REQUIRED_SCRIPTS
 
 NAME = "asmr-subtitle-translator"
 DOCS = (
-    "asmr_subtitle_workflow_no_script", "asmr_subtitle_workflow_with_script",
+    "agent_start", "asmr_subtitle_workflow_no_script", "asmr_subtitle_workflow_with_script",
     "asmr_translation_corpus", "channel_recovery", "cli_design", "learning_library_guide",
     "platform_compatibility", "preflight_confirmation", "task_routing", "user_guide", "workflow_common", "flash",
 )

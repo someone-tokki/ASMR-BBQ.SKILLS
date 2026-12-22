@@ -10,7 +10,7 @@ from typing import Any
 from check_preflight import CONFIRMATION_SOURCES, PREFLIGHT_MARKER, REQUIRED_CONFIRMATION_ITEMS, validate
 from manage_model_profile import DEFAULT_PROFILE
 from track_scope import freeze_tracks, signature
-from workflow_io import now_utc, write_json
+from workflow_io import workflow_lock, now_utc, write_json
 from workflow_policy import resolve_qc_tier
 
 
@@ -161,7 +161,7 @@ def build_profile(args: argparse.Namespace, existing: dict[str, Any] | None = No
     return profile
 
 
-def main() -> int:
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Create a confirmed or proposed ASMR subtitle run_profile.json.")
     parser.add_argument("project_root")
     parser.add_argument("--quality-mode", default="standard", choices=sorted(QUALITY_MODES))
@@ -215,7 +215,7 @@ def main() -> int:
     )
     parser.add_argument("--note", action="append", default=[])
     parser.add_argument("--overwrite", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.assume_defaults_authorized and not args.confirmation_source:
         args.confirmation_source = "user_default_authorized"
     if args.confirmed and not args.confirmation_source:
@@ -227,8 +227,12 @@ def main() -> int:
     if args.wav_only_asr_required and args.wav_only_asr_strategy == "not_applicable":
         raise SystemExit("--wav-only-asr-required requires --wav-only-asr-strategy mp3_cache or original_wav.")
 
-    root = Path(args.project_root)
-    path = profile_path(root)
+    return args
+
+
+def save_profile(args):
+    """Called under the project workflow lock."""
+    path = profile_path(Path(args.project_root))
     existing = json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
     if existing and not args.overwrite:
         raise SystemExit(f"Run profile exists: {path}; pass --overwrite to replace it.")
@@ -236,7 +240,15 @@ def main() -> int:
     if args.confirmed and not profile["confirmed"]:
         raise SystemExit("Invalid confirmation: " + ", ".join(profile["missing"]))
     write_json(path, profile)
-    print(path.as_posix())
+    return profile
+
+
+def main() -> int:
+    args = parse_args()
+    root = Path(args.project_root)
+    with workflow_lock(root):
+        profile = save_profile(args)
+    print(profile_path(root).as_posix())
     if profile["needs_user_confirmation"]:
         print("NEEDS_USER_CONFIRMATION")
         if profile["missing"]:
@@ -245,4 +257,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except TimeoutError as exc:
+        raise SystemExit(str(exc)) from exc

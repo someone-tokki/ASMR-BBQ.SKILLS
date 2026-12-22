@@ -9,6 +9,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+from chat_provider import open_request
 from asr_resume import add_asr_args, DEFAULT_PROMPT, run_transcription
 from omlx_switch import remember
 
@@ -53,17 +54,17 @@ def transcribe(audio_path: Path, *, base_url: str, api_key: str, model: str, lan
         headers["Authorization"] = f"Bearer {api_key}"
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_request(request, timeout) as response:
             raw = response.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"ASR API returned HTTP {exc.code} from {url}: {detail[:500]}") from exc
+        exc.close()
+        raise RuntimeError(f"ASR API returned HTTP {exc.code} from {url}") from exc
     except Exception as exc:
         raise RuntimeError(f"Cannot reach local ASR API at {url}: {exc}") from exc
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise RuntimeError(f"ASR API did not return JSON verbose transcription: {raw[:500]}") from exc
+        raise RuntimeError("ASR API did not return JSON verbose transcription") from exc
     if not isinstance(data, dict):
         raise RuntimeError("ASR API JSON response must be an object")
     return data

@@ -257,7 +257,7 @@ DLsite 音声自带字幕常见格式是 WebVTT。默认最终导出格式按 `.
      --json-out "$PROJECT_ROOT/env_report.json"
    ```
 
-   如报告缺少 `tqdm`、`PyYAML` 等轻量 Python 包，可先预览安装命令：
+   如报告缺少 `tqdm`，可先预览安装命令：
 
    ```bash
    python scripts/check_environment.py --dry-run-install --skip-api

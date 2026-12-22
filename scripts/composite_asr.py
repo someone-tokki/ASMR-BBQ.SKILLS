@@ -48,7 +48,7 @@ def source_path(profile, track):
     return path
 
 
-def identity(profile, files, evidence, *, fast=False):
+def identity(profile, files, evidence, *, fast=False, audio_digest=file_digest):
     tracks = profile["tracks"]
     check_subtitles(profile, files)
     if {f.name for f in files} != {t["stem"] + ".ja.asr.srt" for t in tracks}:
@@ -58,16 +58,16 @@ def identity(profile, files, evidence, *, fast=False):
               "preparation": profile["asr_audio_preparation"]["wav_only_strategy"],
               "ja": {f.name: file_digest(f) for f in files}, "evidence": digest(evidence)}
     if not fast:
-        values["audio"] = {t["stem"]: file_digest(source_path(profile, t)) for t in tracks}
+        values["audio"] = {t["stem"]: audio_digest(source_path(profile, t)) for t in tracks}
     return values
 
 
-def verified(root, profile, files, evidence, *, fast=False):
+def verified(root, profile, files, evidence, *, fast=False, audio_digest=file_digest):
     path = root / "composite_asr" / "report.json"
     if not path.is_file():
         return None
     data = read_json(path)
-    key = identity(profile, files, evidence, fast=fast)
+    key = identity(profile, files, evidence, fast=fast, audio_digest=audio_digest)
     if data.get("sha256") != digest([data.get("inputs"), data.get("tracks")]):
         return None
     if all(data["inputs"].get(k) == v for k, v in key.items()):

@@ -70,7 +70,7 @@ class FlashTests(unittest.TestCase):
         self.ja_file.write_text(JA, encoding="utf-8")
         report = self.root / "stage.json"
         models = {"data": [{"id": "translation"}]}
-        with patch.object(stage, "request_json", return_value=models), \
+        with patch.object(stage, "request_json", side_effect=[models, reply("OK")]), \
              patch.object(tr, "post_json", side_effect=compact_response) as send:
             invoke(stage, self.root, "translate", "--json-out", report)
             self.assertEqual(send.call_count, 1)
@@ -79,7 +79,7 @@ class FlashTests(unittest.TestCase):
             self.assertEqual(send.call_args_list[0].args[2]["chat_template_kwargs"],
                              send.call_args_list[1].args[2]["chat_template_kwargs"])
             self.assertNotIn("thinking_budget", send.call_args.args[2])
-        with patch.object(stage, "request_json", return_value=models), \
+        with patch.object(stage, "request_json", side_effect=[models, reply("OK")]), \
              patch.object(tr, "post_json", return_value=metered([{"i":1,"zh":"晚安。"}], 64)) as send:
             invoke(stage, self.root, "translate", "--json-out", report, expect=1)
             self.assertEqual(send.call_count, 1)
@@ -254,7 +254,7 @@ class FlashTests(unittest.TestCase):
         with patch.object(cli,"tool",side_effect=execute), \
              patch.object(primary,"transcribe",return_value=transcript), \
              patch.object(secondary,"recognize_api",return_value="眠い？"), \
-             patch.object(stage,"request_json",return_value={"data":[{"id":"translation"},{"id":"quality"}]}), \
+             patch.object(stage,"request_json",side_effect=[{"data":[{"id":"translation"},{"id":"quality"}]}, reply("OK")] * 2), \
              patch.object(tr,"post_json",side_effect=translate), \
              patch.object(qc,"post_json",return_value=metered([],0)) as send:
             invoke(cli,"resume",self.work,"--until-review")

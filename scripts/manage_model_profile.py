@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from workflow_io import now_utc, read_json, write_json
+from workflow_io import workflow_lock, now_utc, read_json, write_json
 
 
 PROFILE_NAME = "model_profile.json"
@@ -268,7 +268,13 @@ def main() -> int:
 
     args = parser.parse_args()
     root = Path(args.project_root)
+    if args.command in {"init", "sync-run-profile", "set-stage"}:
+        with workflow_lock(profile_path(root).parent):
+            return execute(root, args)
+    return execute(root, args)
 
+
+def execute(root, args):
     if args.command == "init":
         path = profile_path(root)
         if path.exists() and not args.overwrite:
@@ -335,4 +341,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except TimeoutError as exc:
+        raise SystemExit(str(exc)) from exc

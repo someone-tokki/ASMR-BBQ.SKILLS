@@ -9,6 +9,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from chat_provider import open_request
 from asr_resume import srt_is_complete
 from media_inputs import local_url
 from check_preflight import canonical_asr, load_profile, validate
@@ -88,10 +89,11 @@ def probe_audio_transcriptions(base_url: str, timeout: float = 1.0) -> dict[str,
     url = audio_transcriptions_url(base_url)
     request = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_request(request, timeout) as response:
             status_code = getattr(response, "status", 200)
         return {"base_url": normalize_base_url(base_url), "ok": True, "status_code": status_code, "detail": f"GET {url} -> HTTP {status_code}"}
     except urllib.error.HTTPError as exc:
+        exc.close()
         ok = exc.code in ASR_ENDPOINT_EXISTS_CODES
         return {"base_url": normalize_base_url(base_url), "ok": ok, "status_code": exc.code, "detail": f"GET {url} -> HTTP {exc.code}"}
     except Exception as exc:

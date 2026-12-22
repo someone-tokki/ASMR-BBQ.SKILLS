@@ -5,10 +5,12 @@ import math
 from datetime import timedelta
 from pathlib import Path
 
+from check_preflight import canonical_asr, load_profile, validate
 from media_inputs import asr_audio, collect_audio, is_video, VIDEO_AUDIO_STREAM
 from preflight_gate import add_preflight_args, enforce_preflight
 from subtitle_io import checked_srt, compose_srt_text, Subtitle
-from track_scope import inputs_for
+from track_scope import check_subtitles, inputs_for
+from validate_subtitles import check_srt_paths
 from workflow_io import digest, file_digest, now_utc, read_json, write_json, write_text_atomic
 
 
@@ -26,6 +28,60 @@ def srt_is_complete(path: Path) -> bool:
         return all(a.end <= b.start for a, b in zip(cues, cues[1:]))
     except (OSError, ValueError, IndexError):
         return False
+
+
+def current_srt_hash(entry):
+    # The original hash still binds raw ASR output and join-review timestamps.
+    edits = entry.get("accepted_edits")
+    return edits[-1]["sha256"] if edits else entry.get("srt_sha256")
+
+
+def source_matches(entry, source, asr, audio_digest):
+    return (source.is_file()
+            and (not entry.get("segment_sec") or entry.get("join_version") == 2)
+            and (not is_video(source) or entry.get("video_stream") == VIDEO_AUDIO_STREAM)
+            and entry.get("model") == asr.get("model")
+            and (entry.get("base_url") or "").rstrip("/") == (asr.get("base_url") or "").rstrip("/")
+            and (asr["backend"] == "auto" or entry.get("backend") == canonical_asr(asr["backend"]))
+            and (audio_digest is None or entry.get("source_sha256") == audio_digest(source)))
+
+
+def accept_asr(root, directory, stem, reason):
+    """Record one reviewed SRT without changing the confirmed profile or sibling outputs."""
+    profile = load_profile(root)
+    errors = validate(profile, "all")
+    if errors:
+        raise ValueError("Invalid confirmation: " + ", ".join(errors))
+    if not reason.strip():
+        raise ValueError("Provide an edit reason")
+    if (root / ".qc_applying.json").exists():
+        raise ValueError("Finish the interrupted QC operation before accepting a new edit")
+    asr = profile["stages"]["asr"]
+    track = next((t for t in profile.get("tracks", []) if t["stem"] == stem), None)
+    if not track or asr.get("reuse_existing") or asr["backend"] == "reuse_existing":
+        raise ValueError("Choose a confirmed, locally tracked ASR output")
+    path = directory / f"{stem}.ja.asr.srt"
+    manifest_path = directory / "asr_manifest.json"
+    check_subtitles(profile, [path])
+    if path.is_symlink() or manifest_path.is_symlink() or path.resolve().parent != directory.resolve():
+        raise ValueError("Unsafe ASR path")
+    manifest = read_json(manifest_path)
+    entry = manifest["entries"].get(str(path.resolve()), {})
+    source = Path(profile["source_root"]) / track["asr_input"]
+    if (not source.resolve().is_relative_to(Path(profile["source_root"]).resolve())
+            or entry.get("status") != "success" or not entry.get("signature") or not entry.get("srt_sha256")
+            or not source_matches(entry, source, asr, file_digest)):
+        raise ValueError("ASR evidence is missing or the source or model has changed")
+    previous = current_srt_hash(entry)
+    new = file_digest(path)
+    if previous == new:
+        raise ValueError("No unconfirmed ASR edit for this track")
+    if not srt_is_complete(path) or check_srt_paths([path]) or new != file_digest(path):
+        raise ValueError("Check ASR contents and timing before accepting this track")
+    entry.setdefault("accepted_edits", []).append({
+        "previous_sha256": previous, "sha256": new, "accepted_at": now_utc(), "reason": reason.strip(),
+    })
+    write_json(manifest_path, manifest)
 
 
 def checked_segments(data: dict) -> list[dict]:
@@ -140,15 +196,15 @@ def run_transcription(args, backend, transcribe) -> int:
             raw, srt = output_paths(audio, out, stem)
             previous = manifest["entries"].get(str(srt), {})
             old_hash = file_digest(srt) if srt.exists() else None
-            intact = bool(old_hash and previous.get("srt_sha256") == old_hash)
+            reusable = args.resume and not args.force and previous.get("signature") == output_key
+            if reusable and old_hash and current_srt_hash(previous) == old_hash and srt_is_complete(srt):
+                print(f"SKIP_EXISTING {srt}")
+                continue
+            intact = bool(old_hash and previous.get("srt_sha256") == old_hash and not previous.get("accepted_edits"))
             if srt.exists() and srt.stat().st_size and not intact and not args.overwrite_edited:
                 raise SystemExit(f"Edited or unverified ASR. Use --overwrite-edited to back up and replace: {srt}")
-            if args.resume and not args.force and previous.get("signature") == output_key:
-                if intact and srt_is_complete(srt):
-                    print(f"SKIP_EXISTING {srt}")
-                    continue
-                if raw.is_file() and previous.get("json_sha256") == file_digest(raw):
-                    result = read_json(raw)
+            if reusable and raw.is_file() and previous.get("json_sha256") == file_digest(raw):
+                result = read_json(raw)
             if result is None:
                 with asr_audio(audio, Path(profile["_preflight_profile_root"])) as source:
                     if args.segment_sec:

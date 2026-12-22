@@ -12,7 +12,7 @@ def optional(path):
     return read_json(path) if path.is_file() else {}
 
 
-def listening_report(root: Path, ja_files, profile=None, *, fast=False):
+def listening_report(root: Path, ja_files, profile=None, *, fast=False, audio_digest=file_digest):
     script = optional(root / "asr_vs_script_report.json")
     manifests = {p: optional(p / "asr_manifest.json").get("entries", {}) for p in {f.parent for f in ja_files}}
     result = {"version": 1, "tracks": {}, "stale": [], "count": 0}
@@ -74,7 +74,7 @@ def listening_report(root: Path, ja_files, profile=None, *, fast=False):
             result["count"] += len(items)
     if profile and profile.get("composite_asr"):
         from composite_asr import verified
-        report = verified(root, profile, ja_files, result, fast=fast)
+        report = verified(root, profile, ja_files, result, fast=fast, audio_digest=audio_digest)
         if report is None:
             result["composite_asr"] = {"status": "pending"}
             return result

@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from workflow_io import workflow_lock, write_text_atomic
+
 
 REQUIRED_ITEMS = (
     "scope",
@@ -184,6 +186,11 @@ def main() -> int:
     args = parser.parse_args()
 
     project_root = Path(args.project_root)
+    with workflow_lock(project_root):
+        return write_questionnaire(project_root, args)
+
+
+def write_questionnaire(project_root, args):
     source_root = Path(args.source_project_dir)
     if not source_root.exists():
         raise SystemExit(f"Source project directory not found: {source_root}")
@@ -191,11 +198,13 @@ def main() -> int:
     source = read_json(path_for(project_root, args.audio_source_report, "audio_source_report.json"))
     env = read_json(path_for(project_root, args.env_report, "env_report.json"))
     out = path_for(project_root, args.out, "preflight_questionnaire.md")
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(render(project_root, source_root, scope, source, env), encoding="utf-8")
+    write_text_atomic(out, render(project_root, source_root, scope, source, env))
     print(out.as_posix())
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except TimeoutError as exc:
+        raise SystemExit(str(exc)) from exc

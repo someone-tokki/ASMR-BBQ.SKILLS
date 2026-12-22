@@ -1,10 +1,11 @@
 """Read-only workflow inspection shared by status, plan and resume."""
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 
-from asr_resume import srt_is_complete
-from check_preflight import canonical_asr, load_profile, validate
+from asr_resume import current_srt_hash, source_matches, srt_is_complete
+from check_preflight import load_profile, validate
 from export_final_subtitles import preview_delivery
 from media_inputs import is_video, VIDEO_AUDIO_STREAM
 from qc_evidence import listening_report
@@ -13,9 +14,56 @@ from subtitle_memory import memory_for
 from track_scope import approved_stems, project_paths
 from subtitle_prompts import TRANSLATE_PROMPT, TRANSLATE_VERSION
 from validate_subtitles import check_final_dir, check_pairs, check_srt_paths
-from workflow_io import digest, file_digest, read_json, visible_files
+from workflow_io import digest, file_digest, read_json, visible_files, write_json
 from workflow_policy import (approval_for, check_reports, checks_key, full_qc_report,
                              hashes, qc_dependencies, read_if, translation_key)
+
+
+def audio_stamp(path):
+    info = path.stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def verified_audio_hash(path, stamp):
+    value = file_digest(path)
+    if audio_stamp(path) != stamp:
+        raise ValueError(f"Source changed during verification: {path.name}")
+    return value
+
+
+cached_audio_hash = lru_cache(maxsize=512)(verified_audio_hash)
+
+
+class AudioDigests:
+    """Read-only on status. Only a locked resume persists verified metadata."""
+    def __init__(self, root, *, fresh=False):
+        self.path = root / ".audio_hashes.json"
+        self.fresh = fresh
+        self.records = {}
+        if not fresh and self.path.is_file() and not self.path.is_symlink():
+            try:
+                data = read_json(self.path)
+                if isinstance(data, dict):
+                    self.records = data
+            except ValueError:
+                pass  # A damaged optimization must not bypass or block a real read.
+        self.used = {}
+
+    def __call__(self, source):
+        path = source.resolve()
+        key = str(path)
+        stamp = audio_stamp(path)
+        record = self.used.get(key, self.records.get(key))
+        if not (isinstance(record, dict) and record.get("stamp") == list(stamp)
+                and isinstance(record.get("sha256"), str)):
+            read = verified_audio_hash if self.fresh else cached_audio_hash
+            record = {"stamp": list(stamp), "sha256": read(path, stamp)}
+        self.used[key] = record
+        return record["sha256"]
+
+    def save(self):
+        if self.used and self.used != self.records:
+            write_json(self.path, self.used)
 
 
 def directories(root):
@@ -63,7 +111,7 @@ def track_plan(root, state):
     return plan
 
 
-def inspect_project(root, *, fast=False):
+def inspect_project(root, *, fast=False, audio_digest=None):
     state = {"project": root.parent.name, "scope": "missing", "asr": "missing", "translation": "missing",
              "validation": "missing", "qc": "missing", "export": "missing", "learning": "missing",
              "next": "init" if not (root / "project_config.json").exists() else "run --interactive"}
@@ -95,6 +143,8 @@ def inspect_project(root, *, fast=False):
     if state["asr"] != "complete":
         state["next"] = "Supply missing confirmed ASR files" if reuse else "asr"
         return state
+    if not fast and audio_digest is None:
+        audio_digest = AudioDigests(root)
     if not reuse:
         entries = read_if(ja / "asr_manifest.json").get("entries", {})
         state["join_review"] = []
@@ -104,15 +154,12 @@ def inspect_project(root, *, fast=False):
             source = Path(profile["source_root"]) / track["asr_input"]
             for cue in entry.get("join_review", []):
                 state["join_review"].append({"track": track["stem"], "start": cue["start"], "end": cue["end"]})
-            if entry.get("srt_sha256") != file_digest(path):
-                state.update(asr="edited", next="Review edited ASR and explicitly confirm reuse_existing")
+            if current_srt_hash(entry) != file_digest(path):
+                state.update(asr="edited", affected_tracks=[track["stem"]],
+                             next="Review edited ASR with accept-asr --track <stem> --reason <reason>"
+                                  if entry.get("srt_sha256") else "Review unverified ASR and confirm reuse_existing")
                 return state
-            if ((entry.get("segment_sec") and entry.get("join_version") != 2)
-                    or (is_video(source) and entry.get("video_stream") != VIDEO_AUDIO_STREAM)
-                    or not source.is_file() or entry.get("model") != asr.get("model")
-                    or (entry.get("base_url") or "") != (asr.get("base_url") or "").rstrip("/")
-                    or (asr["backend"] != "auto" and entry.get("backend") != canonical_asr(asr["backend"]))
-                    or (not fast and entry.get("source_sha256") != file_digest(source))):
+            if not source_matches(entry, source, asr, None if fast else audio_digest):
                 state.update(asr="stale", next="asr")
                 return state
     journal = root / ".qc_applying.json"
@@ -121,7 +168,7 @@ def inspect_project(root, *, fast=False):
         return state
     listening = None
     if profile.get("composite_asr"):
-        listening = listening_report(root, ja_files, profile, fast=fast)
+        listening = listening_report(root, ja_files, profile, fast=fast, audio_digest=audio_digest)
         state["composite_asr"] = listening["composite_asr"]
         if state["composite_asr"]["status"] != "complete":
             state["next"] = "composite-asr"
@@ -249,8 +296,8 @@ def proof(root):
     return hashes(paths) if all(p.is_file() for p in paths) else {}
 
 
-def status(root, *, fast=False):
-    state = inspect_project(root, fast=fast)
+def status(root, *, fast=False, audio_digest=None):
+    state = inspect_project(root, fast=fast, audio_digest=audio_digest)
     next_step = state["next"]
     known = {"init", "asr", "composite-asr", "translate", "validate", "confirm-translation", "qc", "review",
              "apply", "export", "learning", "done"}

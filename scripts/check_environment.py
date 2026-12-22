@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from chat_provider import open_request
 from resolve_asr_route import (
     dedupe_urls,
     existing_asr_files as valid_asr_files,
@@ -22,7 +23,7 @@ from resolve_asr_route import (
     probe_audio_transcriptions,
 )
 from shared_asr_env import shared_whisper_available, shared_whisper_python
-from workflow_io import now_utc
+from workflow_io import now_utc, write_json
 
 
 STATUSES = ("OK", "WARN", "FAIL")
@@ -99,15 +100,9 @@ REQUIRED_SCRIPTS = [
 CORE_IMPORTS = [
     {
         "module": "tqdm",
-        "package": "tqdm",
+        "package": "tqdm>=4.66,<5",
         "status_if_missing": "FAIL",
         "detail": "Required by batch/long-running ASR, translation, and QC scripts.",
-    },
-    {
-        "module": "yaml",
-        "package": "PyYAML",
-        "status_if_missing": "WARN",
-        "detail": "Needed by skill-creator validation helpers and YAML metadata checks; not required for subtitle runtime.",
     },
 ]
 
@@ -565,14 +560,14 @@ def check_dependency_install_plan() -> list[Check]:
     missing = missing_installable_python_packages()
     if not missing:
         return [Check("install", "python_packages", "OK", "No missing installable Python packages")]
-    package_list = " ".join(dep["package"] for dep in missing)
+    package_list = " ".join(f'"{dep["package"]}"' for dep in missing)
     return [
         Check(
             "install",
             "python_packages",
             "WARN",
             f"Missing installable package(s): {package_list}",
-            f"To install into the active interpreter: {sys.executable} -m pip install {package_list}",
+            f'To install into the active interpreter: "{sys.executable}" -m pip install {package_list}',
         )
     ]
 
@@ -593,7 +588,7 @@ def install_missing_python_packages(*, dry_run: bool) -> list[Check]:
                     package,
                     "WARN",
                     "Dry run; package not installed",
-                    " ".join(command),
+                    f'"{sys.executable}" -m pip install "{package}"',
                 )
             )
             continue
@@ -806,10 +801,11 @@ def check_api(
         request_headers["Authorization"] = f"Bearer {api_key}"
     request = urllib.request.Request(url, headers=request_headers, method="GET")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_request(request, timeout) as response:
             payload = response.read()
             status_code = getattr(response, "status", 200)
     except urllib.error.HTTPError as exc:
+        exc.close()
         return [
             Check(
                 "api",
@@ -879,7 +875,7 @@ def write_json_report(path: Path, checks: list[Check]) -> None:
         **summarize(checks),
         "checks": [asdict(check) for check in checks],
     }
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    write_json(path, payload)
 
 
 def main() -> int:

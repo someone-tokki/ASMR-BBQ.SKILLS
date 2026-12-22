@@ -37,6 +37,8 @@ python scripts/asmr_subtitle.py resume "$WORK_DIR"
 
 默认每次 `resume` 推进一个阶段。如需连续完成已确认的自动步骤，用 `resume "$WORK_DIR" --until-review`。遇到审核、应用修订、交付或学习选择时会停下。`status` 只读，`status "$WORK_DIR" --fast` 省略原始音频的内容校验。单项工具用法见[共享执行步骤](docs/workflow_common.md)。
 
+手动修正日文字幕后，可按[单轨确认步骤](docs/cli_design.md#确认单轨识别修订)保留改动。模型冷启动较慢时可用 `resume "$WORK_DIR" --probe-timeout 300` 延长预热等待时间。字幕交付采用[统一的命名与时间码约定](docs/cli_design.md#字幕交付格式)。
+
 ## 视频音声
 
 可以直接给出一个视频，也可以把视频与音频放在同一个作品目录里。单个视频从这条命令开始，后续确认和续跑沿用上面的步骤，`WORK_DIR` 设为视频所在目录。

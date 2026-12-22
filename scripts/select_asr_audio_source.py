@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import shutil
 import unicodedata
@@ -12,6 +11,7 @@ from pathlib import Path
 
 from media_inputs import audio_duration, duration_error, is_video
 from scan_audio_scope import scan
+from workflow_io import workflow_lock, write_json
 
 
 NO_SE_PATTERNS = [
@@ -360,8 +360,8 @@ def main() -> int:
     print_report(report)
     if args.json_out:
         out_path = Path(args.json_out).expanduser()
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        with workflow_lock(out_path.parent):
+            write_json(out_path, report)
         print(f"\nWROTE {out_path.as_posix()}")
     return 0
 

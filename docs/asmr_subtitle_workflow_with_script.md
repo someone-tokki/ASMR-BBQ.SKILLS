@@ -54,7 +54,7 @@ DLsite 音声自带字幕常见格式是 WebVTT。默认最终导出格式按 `.
 - ASR 可选示例：用户明确选择 `mlx_whisper` 时，可用 `mlx-community/whisper-large-v3-mlx-4bit` 或其他已准备好的 ASR 模型。
 - 默认翻译后端：`auto`。Windows/WSL 优先 Ollama；macOS 可继续使用 oMLX 的 OpenAI-compatible 本地 API；LM Studio、本机其他推理服务或云端模型作为 fallback。
 - 翻译模型示例：`Qwen2.5-32B-Instruct-GGUF-Q4_K_M`
-- 依赖示例：`tqdm`, `PyYAML`, `pdftotext`
+- 依赖示例：`tqdm`, `pdftotext`
 
 替换原则：
 

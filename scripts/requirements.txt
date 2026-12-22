@@ -1,2 +1,1 @@
-tqdm
-PyYAML
+tqdm>=4.66,<5

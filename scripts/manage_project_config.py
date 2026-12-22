@@ -7,7 +7,7 @@ import platform
 from pathlib import Path
 from typing import Any
 
-from workflow_io import now_utc, read_json as read_config, write_json as write_config
+from workflow_io import workflow_lock, now_utc, read_json as read_config, write_json as write_config
 
 
 CONFIG_NAME = "project_config.json"
@@ -168,7 +168,7 @@ def add_common_init_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--overwrite", action="store_true", help="Overwrite an existing project_config.json.")
 
 
-def main() -> int:
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Create and inspect ASMR subtitle project configuration records.")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -179,17 +179,24 @@ def main() -> int:
     show_parser.add_argument("project_root", help="Project output root or a project_config.json path.")
     show_parser.add_argument("--json", action="store_true", help="Print full JSON instead of a summary.")
 
-    args = parser.parse_args()
+    return parser.parse_args(argv)
 
+
+def create_config(args):
+    """Called under the project workflow lock."""
+    path = config_path(Path(args.project_root))
+    existing = read_config(path) if path.exists() else None
+    if existing and not args.overwrite:
+        raise SystemExit(f"Config exists: {path}. Pass --overwrite to replace it.")
+    write_config(path, build_config(args, existing))
+    return path
+
+
+def main() -> int:
+    args = parse_args()
     if args.command == "init":
-        root = Path(args.project_root)
-        path = config_path(root)
-        existing = read_config(path) if path.exists() else None
-        if existing and not args.overwrite:
-            raise SystemExit(f"Config exists: {path}; pass --overwrite to replace it.")
-        data = build_config(args, existing)
-        write_config(path, data)
-        print(path.as_posix())
+        with workflow_lock(Path(args.project_root)):
+            print(create_config(args).as_posix())
         return 0
 
     show_target = Path(args.project_root)
@@ -203,4 +210,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except TimeoutError as exc:
+        raise SystemExit(str(exc)) from exc

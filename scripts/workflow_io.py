@@ -92,9 +92,29 @@ def writer_lock(path: Path, timeout: float = 15.0):
                 break
             except OSError as exc:
                 if time.monotonic() >= end:
-                    raise TimeoutError(f"Another writer is active: {path.name}") from exc
+                    owner = ""
+                    if path.name == ".workflow.lock":
+                        try:
+                            handle.seek(1)
+                            pid = handle.read(20).strip()
+                            if pid.isdigit():
+                                owner = f" (PID {int(pid)})"
+                        except OSError:
+                            pass
+                    raise TimeoutError(f"Another writer is active: {path.name}{owner}") from exc
                 time.sleep(0.05)
+        if path.name == ".workflow.lock":
+            # Keep byte zero reserved for msvcrt. Only the lock holder publishes its PID.
+            if os.fstat(handle.fileno()).st_nlink != 1:
+                raise ValueError("Unsafe workflow lock")
+            handle.truncate(1)
+            handle.write(str(os.getpid()).encode("ascii"))
+            handle.flush()
         yield
+
+
+def workflow_lock(root: Path):
+    return writer_lock(root / ".workflow.lock", timeout=1)
 
 
 def text_digest(value: str):

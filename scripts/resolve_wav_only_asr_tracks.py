@@ -13,7 +13,7 @@ from typing import Any
 
 from media_inputs import duration_error, is_video
 from select_asr_audio_source import path_warnings, track_key as normalized_key
-from workflow_io import digest
+from workflow_io import digest, workflow_lock, write_json
 
 
 MP3_EXTENSIONS = {".mp3"}
@@ -180,8 +180,8 @@ def main() -> int:
     report = build_report(scope_report, source_report, scope=args.scope, selected_dirs=args.selected_audio_dir, selected_files=args.selected_audio_file, asr_source_explicit=args.asr_source_explicit)
     if args.json_out:
         output = Path(args.json_out)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        with workflow_lock(output.parent):
+            write_json(output, report)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0
 

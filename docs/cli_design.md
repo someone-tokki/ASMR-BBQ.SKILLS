@@ -33,6 +33,8 @@ python scripts/asmr_subtitle.py run "$WORK_DIR" --interactive --answers "$WORK_D
 python scripts/asmr_subtitle.py resume "$WORK_DIR"
 ```
 
+配置写入、发现、提交答案、单轨确认和续跑共用工程锁。出现占用提示时，请按 PID 查看当前任务，待它结束后重试。无需删除锁文件。
+
 提交答案只保存确认记录。每次 `resume` 执行当前可安全推进的一个阶段。已有确认需要修改时按[确认说明](preflight_confirmation.md)重新生成，保留原工作稿。旧项目缺少逐轨映射时先重新确认再用统一入口。
 
 `status --plan` 可逐轨核对确认的音源、复用依据、工作稿、交付目标及缺失文件。若已有工作稿缺少来源记录，先人工核对再执行 `resume --accept-existing-translation`。修改已导入文件后需要再次确认。
@@ -57,7 +59,9 @@ python scripts/asmr_subtitle.py status "$WORK_DIR" --fast --plan
 python scripts/asmr_subtitle.py resume "$WORK_DIR" --until-review
 ```
 
-`--fast` 仅跳过原始音频摘要，正式执行仍会核对原音频。状态沿用 `next`，并提供 `action`、`reason`、`requires_confirmation`。需重译时 `affected_tracks` 列出受影响轨道。
+普通 `status` 只读。它按源文件的绝对路径、设备、inode、大小、纳秒级修改时间和状态变更时间复用摘要。成功续跑后，工程内的 `.audio_hashes.json` 可供下次查询使用。旧工程没有缓存时首次查询仍需读取原音频或视频。`--fast` 跳过原始媒体摘要，仅供预览。`resume --finalize` 会绕过缓存，重新核对新转写所用的全部源文件。
+
+状态沿用 `next`，并提供 `action`、`reason`、`requires_confirmation`。需重译时 `affected_tracks` 列出受影响轨道。
 
 连续运行只处理已确认的自动步骤。无候选的 QC 会自动生成空审核记录，停在交付确认。MCP、来源待确认、旧审核、候选决定、应用、导出和学习选择均需另行处理。显式授权选项必须与当前步骤对应。
 
@@ -68,6 +72,27 @@ python scripts/asmr_subtitle.py resume "$WORK_DIR" --until-review
 | 新增风险正则、调整可读性阈值 | 重做检查。命中范围变化时更新 QC |
 | 翻译标签变更 | 重新规划 QC，按块检查缓存 |
 | 再次更改已预演的决定 | 原预演失效，重新运行无参数的 `resume` 并查看差异 |
+
+## 确认单轨识别修订
+
+先检查 `status --plan` 中的 `stem` 和 `affected_tracks`。核对修过的日文稿和时间轴后，按轨道记录原因。例如修正了 `01.ja.asr.srt` 的首句时间，可运行以下命令。
+
+```bash
+python scripts/asmr_subtitle.py accept-asr "$WORK_DIR" --track "01" --reason "复听后修正首句起点"
+python scripts/asmr_subtitle.py resume "$WORK_DIR"
+```
+
+该命令仅适用于有转写记录、音源和模型仍匹配的轨道。缺少转写记录、时间轴重叠、源文件变化或选择了 `reuse_existing` 时无法接受。原始转写摘要保留在 `asr_manifest.json`，该轨的 `accepted_edits` 记录前后摘要、时间和原因。工程确认及其他轨道保持原样。后续按实际变化更新译稿、复听证据和质检，人工修改过的译稿仍需核对。
+
+## 模型预热和重试
+
+本机音频上传、探测和聊天请求直连回环地址，拒绝 HTTP 重定向。首次聊天预热默认等待 180 秒。预热时间不计入行为检查。若提示预热超时，可查看加载进度并增加等待时间。空回复、思考泄漏或结构化输出失败仍需检查模型设置。
+
+```bash
+python scripts/asmr_subtitle.py resume "$WORK_DIR" --probe-timeout 300
+```
+
+翻译和 QC 请求遇到 HTTP 408、429、5xx、超时或连接中断时，最多额外重试三次。等待时间逐次加倍并加入少量随机延迟。服务端指定 `Retry-After` 时至少等到指定时间，超过 120 秒则停下并提示稍后续跑。400、401、403 和证书校验失败会直接停止。模型加载和卸载按独立规则执行。
 
 ## 本机 oMLX 切换
 
@@ -106,6 +131,13 @@ python scripts/asmr_subtitle.py resume "$WORK_DIR" --segment-sec 900 --overlap-s
 python scripts/asmr_subtitle.py resume "$WORK_DIR" --apply
 python scripts/asmr_subtitle.py resume "$WORK_DIR" --finalize
 ```
+
+## 字幕交付格式
+
+- 文件放在作品根目录的 `subtitles/` 下。沿用确认清单中的 `stem`，保留轨号、空格和版本后缀，中文语言标记为 `.zh`。例如 `01 Quiet 夜.mp4` 对应 `01 Quiet 夜.zh.vtt`，选择 SRT 或两种格式时可交付 `01 Quiet 夜.zh.srt`。
+- 文件采用 UTF-8、无 BOM、LF 换行。两种格式使用同一条媒体时间轴，精度为毫秒。字幕按时间递增，起点早于终点，条目之间不重叠，以空行分隔。
+- VTT 以 `WEBVTT` 和空行开头，时间写作 `00:00:00.125 --> 00:00:01.250`。SRT 从 1 连续编号，时间写作 `00:00:00,125 --> 00:00:01,250`。
+- 仓库中的 `tests/fixtures/player/` 提供同一轨的两份样本。播放器读入后应识别中文，两条字幕分别位于 0.125 至 1.250 秒和 3723.456 至 3724.789 秒。
 
 ## 复听清单
 
