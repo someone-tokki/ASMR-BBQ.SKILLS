@@ -9,6 +9,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+from media_inputs import asr_audio
 from subtitle_io import format_srt_timestamp, parse_srt_text
 from workflow_io import file_digest, write_json
 
@@ -281,17 +282,17 @@ def main() -> int:
     manifest = build_manifest(audio_path, out_dir, windows, dry_run=args.dry_run)
     out_dir.mkdir(parents=True, exist_ok=True)
     if not args.dry_run:
-        for item, window in zip(manifest["windows"], windows, strict=True):
-            run_ffmpeg_split(
-                audio_path,
-                window,
-                Path(item["left_clip"]),
-                Path(item["right_clip"]),
-                overwrite=args.overwrite,
-            )
-
-            for key in ("left_clip", "right_clip"):
-                item[key + "_sha256"] = file_digest(Path(item[key]))
+        with asr_audio(audio_path, out_dir) as source:
+            for item, window in zip(manifest["windows"], windows, strict=True):
+                run_ffmpeg_split(
+                    source,
+                    window,
+                    Path(item["left_clip"]),
+                    Path(item["right_clip"]),
+                    overwrite=args.overwrite,
+                )
+                for key in ("left_clip", "right_clip"):
+                    item[key + "_sha256"] = file_digest(Path(item[key]))
 
     manifest_path = out_dir / "channel_recovery_manifest.json"
     review_path = out_dir / "channel_recovery_review.md"

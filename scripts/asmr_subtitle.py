@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 import memory_commands
+from media_inputs import is_audio
 from qc_evidence import listening_report
 from workflow_planner import directories, proof, status, track_plan
 from workflow_policy import approval_for, check_reports, hashes, read_if
@@ -47,13 +48,17 @@ def init(work):
 def discover(work, root):
     if (root / "run_profile.json").exists() and read_json(root / "run_profile.json").get("confirmed"):
         raise SystemExit("Existing confirmation preserved. Use status or resume. Reconfirm changes with prepare_run_profile.py.")
-    inventory, sources = scan(work), select([work])
+    inventory = scan(work)
+    if work.is_file() and not inventory["audio_file_count"]:
+        reason = inventory["skipped_videos"][0]["reason"]
+        raise SystemExit(f"{work.name} 没有音轨" if reason == "no_audio_stream" else f"无法读取 {work.name} 的音轨")
+    sources = select([work], inventory=inventory)
     write_json(root / "audio_scope_report.json", inventory)
     write_json(root / "audio_source_report.json", sources)
     env_path = root / "env_report.json"
     tool("check_environment", "--config", root, "--skip-api", "--json-out", env_path, optional=True)
     questions = root / "preflight_questionnaire.md"
-    text = render(root, work, inventory, sources, read_json(env_path))
+    text = render(root, Path(inventory["source_root"]), inventory, sources, read_json(env_path))
     write_text_atomic(questions, text)
     template = {
         "confirmed": False, "questionnaire_sha256": file_digest(questions),
@@ -355,7 +360,7 @@ def main():
     memory_commands.add_parser(commands)
     for action in ("init", "run", "status", "resume"):
         sub = commands.add_parser(action)
-        sub.add_argument("work_dir", type=Path)
+        sub.add_argument("work_dir", type=Path, help="Work directory or a single media file in it")
         if action == "status":
             sub.add_argument("--fast", action="store_true", help="Summary without hashing original audio")
             sub.add_argument("--plan", action="store_true", help="Include confirmed per-track inputs, outputs and stages")
@@ -373,11 +378,19 @@ def main():
             sub.add_argument("--finalize", action="store_true")
             sub.add_argument("--learning", choices=["agent-assisted", "user-review", "skip"])
     args = parser.parse_args()
-    work = args.work_dir.expanduser().resolve()
-    if not work.is_dir():
-        parser.error("A work directory is required")
+    source = args.work_dir.expanduser().resolve()
+    single = args.action != "memory" and is_audio(source)
+    if not source.is_dir() and not single:
+        parser.error("A work directory or supported audio/video file is required")
+    work = source.parent if single else source
     root = work / "subtitle_project"
     try:
+        # A folder has one project. A file argument must never resume a sibling's jobs.
+        if single and args.action in {"status", "resume"} and (root / "run_profile.json").exists():
+            profile = load_profile(root)
+            if (Path(profile.get("source_root", "")).resolve() != work
+                    or [t.get("source") for t in profile.get("tracks", [])] != [source.name]):
+                raise SystemExit("Confirmed project scope differs from this file. Check the work directory.")
         if args.action == "memory":
             print(json.dumps(memory_commands.execute(root, args), ensure_ascii=False, indent=2))
             return 0
@@ -388,9 +401,14 @@ def main():
             return 0
         if args.action == "run":
             if args.answers:
+                if single:
+                    scope = read_json(root / "audio_scope_report.json")
+                    files = [item["path"] for folder in scope["folders"] for item in folder["files"]]
+                    if Path(scope["source_root"]) != work or files != [source.name]:
+                        raise SystemExit("Run discovery for this file before confirming it.")
                 confirm(root, args.answers)
             else:
-                discover(work, init(work))
+                discover(source, init(work))
         if args.action == "resume":
             if not root.is_dir():
                 raise SystemExit("Initialize the project before resuming")

@@ -11,7 +11,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from media_inputs import duration_error
+from media_inputs import duration_error, is_video
 from select_asr_audio_source import path_warnings, track_key as normalized_key
 from workflow_io import digest
 
@@ -122,6 +122,8 @@ def build_report(scope_report: dict[str, Any], source_report: dict[str, Any] | N
             if len(matches) != 1 or (len(selected) > 1 and pinned in indexed):
                 raise ValueError(f"Ambiguous explicit ASR input for {original}")
             chosen, reason = matches[0], "user_override"
+        elif is_video(path):
+            reason = "extract_video_audio"
         elif not asr_source_explicit:
             if original in preferred:
                 chosen, reason = preferred[original]["path"], "aligned_no_se_source"

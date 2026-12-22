@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from media_inputs import audio_duration, collect_audio
+from media_inputs import audio_duration, collect_audio, is_video
 from workflow_io import digest, file_digest, now_utc, read_json, write_json
 
 
@@ -186,7 +186,10 @@ def main() -> int:
                     removed += 1
         print(json.dumps({"cache_dir": cache_root.as_posix(), "removed_mp3_files": removed}, ensure_ascii=False))
         return 0
-    audio_files = collect_audio(input_path, args.glob, args.recursive)
+    # The ASR runner extracts video tracks on demand, outside this persistent cache.
+    audio_files = [path for path in collect_audio(input_path, args.glob, args.recursive) if not is_video(path)]
+    if input_path.is_file() and is_video(input_path):
+        raise SystemExit("Pass the original video directly to the transcription command for temporary extraction.")
     if args.normalize and args.normalize_format == "mp3":
         if not args.wav_only_report:
             raise SystemExit("Temporary MP3 preparation requires --wav-only-report; do not convert WAV when a native MP3 source may exist.")

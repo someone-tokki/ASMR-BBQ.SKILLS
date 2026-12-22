@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from media_inputs import collect_audio, wav_duration
+from media_inputs import collect_audio, is_video, probe_video, wav_duration
 
 
 NO_SE_MARKERS = ("no se", "nose", "no_se", "no-se", "無se", "无se", "seなし", "se抜き")
@@ -42,8 +42,25 @@ def folder_key(root: Path, audio: Path) -> str:
 
 def scan(root: Path) -> dict[str, Any]:
     audio_files = collect_audio(root, recursive=True)
+    if root.is_file():
+        root = root.parent
     folders: dict[str, dict[str, Any]] = {}
+    skipped_videos = []
     for audio in audio_files:
+        rel = audio.relative_to(root).as_posix()
+        details = {}
+        if is_video(audio):
+            try:
+                streams, duration = probe_video(audio)
+            except ValueError:
+                skipped_videos.append({"path": rel, "reason": "probe_failed"})
+                continue
+            if streams == 0:
+                skipped_videos.append({"path": rel, "reason": "no_audio_stream"})
+                continue
+            details["audio_stream_count"] = streams
+        else:
+            duration = wav_duration(audio)
         key = folder_key(root, audio)
         record = folders.setdefault(
             key,
@@ -57,16 +74,11 @@ def scan(root: Path) -> dict[str, Any]:
                 "files": [],
             },
         )
-        duration = wav_duration(audio)
         record["audio_count"] += 1
         if duration is None:
             record["unknown_duration_count"] += 1
         else:
             record["known_duration_sec"] += duration
-        try:
-            rel = audio.relative_to(root).as_posix()
-        except ValueError:
-            rel = audio.as_posix()
         record["files"].append(
             {
                 "path": rel,
@@ -74,6 +86,7 @@ def scan(root: Path) -> dict[str, Any]:
                 "extension": audio.suffix.lower(),
                 "duration_sec": duration,
                 "size_bytes": audio.stat().st_size,
+                **details,
             }
         )
     folder_list = sorted(folders.values(), key=lambda item: item["folder"])
@@ -81,7 +94,8 @@ def scan(root: Path) -> dict[str, Any]:
         "version": 1,
         "source_root": root.resolve().as_posix(),
         "audio_folder_count": len(folder_list),
-        "audio_file_count": len(audio_files),
+        "audio_file_count": len(audio_files) - len(skipped_videos),
+        "skipped_videos": skipped_videos,
         "folders": folder_list,
         "scope_policy": (
             "Ask the user which listed audio folders should be translated. "
@@ -94,6 +108,8 @@ def print_text(report: dict[str, Any]) -> None:
     print(f"source_root: {report['source_root']}")
     print(f"audio_folders: {report['audio_folder_count']}")
     print(f"audio_files: {report['audio_file_count']}")
+    for skipped in report["skipped_videos"]:
+        print(f"SKIP {skipped['path']} ({skipped['reason']})")
     for index, folder in enumerate(report["folders"], start=1):
         duration = folder["known_duration_sec"]
         duration_text = f"{duration / 60:.1f} min known" if duration else "duration unknown"

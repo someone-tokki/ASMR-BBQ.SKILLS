@@ -37,6 +37,19 @@ python scripts/asmr_subtitle.py resume "$WORK_DIR"
 
 `status --plan` 可逐轨核对确认的音源、复用依据、工作稿、交付目标及缺失文件。若已有工作稿缺少来源记录，先人工核对再执行 `resume --accept-existing-translation`。修改已导入文件后需要再次确认。
 
+## 视频输入
+
+作品目录里可以混放音频和视频。只处理一个文件时，可把 `init`、`run`、`status` 和 `resume` 的目录参数换成该文件。单文件扫描时 `all` 只包含该文件。工程和字幕仍放在文件所在目录，每个目录共用一个工程。要处理同一目录下的多个视频，请对目录运行一次发现，再选择范围。
+
+```bash
+python scripts/asmr_subtitle.py run "$WORK_DIR/本篇.mp4" --interactive
+```
+
+- 支持 MP4、M4V、MOV、MKV、WebM、AVI、WMV、FLV、MPG、MPEG、TS、MTS、M2TS、3GP、OGV 和 VOB。可解码格式取决于本机 FFmpeg。
+- 扫描用 `ffprobe` 读取音轨数与时长。无音轨或探测失败的视频列在 `skipped_videos`。若缺少 `ffprobe`，音轨数会标为待核对，仍可用 `ffmpeg` 尝试提取。
+- 默认选择第一条音轨（`0:a:0`）。有多条时请先核对顺序。视频沿用自身时间轴，不自动替换为同名音频或无 SE 版本。识别时临时生成 16 kHz 双声道 WAV，每小时约需 230 MB 工作空间。转写完成或报错退出时清理。复用日文稿无需提取，开启复合 ASR 时复听仍需原视频。
+- 长视频如受 API 请求大小限制，可在转写阶段用 `resume "$WORK_DIR" --segment-sec 300 --overlap-sec 8`。每段音频约 19 MB，按接口限额调整。断点续跑使用相同参数。
+
 ## 连续运行与恢复
 
 ```bash

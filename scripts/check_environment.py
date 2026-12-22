@@ -642,7 +642,7 @@ def check_external_tools(config: dict[str, Any] | None, *, require_asr: bool, di
             "ffmpeg",
             "OK" if ffmpeg_path else ("FAIL" if ffmpeg_required else "WARN"),
             f"Found {ffmpeg_path}" if ffmpeg_path else "Command not found",
-            "Required by openai-whisper when this run creates new ASR; existing ASR files can continue without it.",
+            "Required for extracting video audio and running openai-whisper. Existing ASR can be reused without it.",
         )
     )
 

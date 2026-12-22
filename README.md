@@ -4,7 +4,7 @@
 
 它适合做这些事：
 
-- 扫描 RJ 作品目录里的音频范围；
+- 扫描作品目录中的音频和视频，自动提取视频音轨；
 - 复用或创建日文 ASR 字幕；
 - 把日文 ASMR 字幕翻成自然的简体中文；
 - 维持术语、语气和 ASMR 可读性一致；
@@ -36,6 +36,16 @@ python scripts/asmr_subtitle.py resume "$WORK_DIR"
 ```
 
 默认每次 `resume` 推进一个阶段。如需连续完成已确认的自动步骤，用 `resume "$WORK_DIR" --until-review`。遇到审核、应用修订、交付或学习选择时会停下。`status` 只读，`status "$WORK_DIR" --fast` 省略原始音频的内容校验。单项工具用法见[共享执行步骤](docs/workflow_common.md)。
+
+## 视频音声
+
+可以直接给出一个视频，也可以把视频与音频放在同一个作品目录里。单个视频从这条命令开始，后续确认和续跑沿用上面的步骤，`WORK_DIR` 设为视频所在目录。
+
+```bash
+python scripts/asmr_subtitle.py run "/path/to/本篇.mp4" --interactive
+```
+
+支持 MP4、MKV、MOV、WebM、AVI 等格式。确认单会列出视频、音轨数和跳过原因。转写时由本机 FFmpeg 提取第一条音轨，只把音频交给识别模型。临时 WAV 在转写结束后清理，原视频保持不变。默认导出 `subtitles/本篇.zh.vtt`。长视频分段和多音轨说明见 [CLI 使用说明](docs/cli_design.md)。
 
 ## Flash 和复合 ASR
 

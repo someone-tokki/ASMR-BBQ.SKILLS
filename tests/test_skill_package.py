@@ -48,5 +48,7 @@ class Package(unittest.TestCase):
             self.assertFalse(json.loads(run(root, "scripts/asmr_subtitle.py", "memory", "status", "."))["pending"])
             tests = root / "tests"
             tests.mkdir()
-            shutil.copy2(ROOT / "tests/test_pipeline.py", tests / "test_pipeline.py")
-            run(tests, "-m", "unittest", "test_pipeline.Workflow.test_cli_workflow")
+            for name in ("test_pipeline.py", "test_video.py"):
+                shutil.copy2(ROOT / "tests" / name, tests / name)
+            run(tests, "-m", "unittest", "test_pipeline.Workflow.test_cli_workflow",
+                "test_video.VideoWorkflow.test_single_video_cli_through_translation_and_export")

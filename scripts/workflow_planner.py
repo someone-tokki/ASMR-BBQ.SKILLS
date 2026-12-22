@@ -6,6 +6,7 @@ from pathlib import Path
 from asr_resume import srt_is_complete
 from check_preflight import canonical_asr, load_profile, validate
 from export_final_subtitles import preview_delivery
+from media_inputs import is_video, VIDEO_AUDIO_STREAM
 from qc_evidence import listening_report
 from subtitle_io import checked_srt
 from subtitle_memory import memory_for
@@ -53,6 +54,8 @@ def track_plan(root, state):
                "missing": [p.name for p in [src, target, *outputs] if not p.is_file() or not p.stat().st_size]}
         if not reuse and track["extension"] in {".wav", ".wave"}:
             row["wav_strategy"] = profile["asr_audio_preparation"]["wav_only_strategy"]
+        if not reuse and is_video(Path(track["asr_input"])):
+            row["video_stream"] = VIDEO_AUDIO_STREAM
         rows.append(row)
     plan = {"stages": stages, "tracks": rows}
     if profile.get("composite_asr"):
@@ -105,6 +108,7 @@ def inspect_project(root, *, fast=False):
                 state.update(asr="edited", next="Review edited ASR and explicitly confirm reuse_existing")
                 return state
             if ((entry.get("segment_sec") and entry.get("join_version") != 2)
+                    or (is_video(source) and entry.get("video_stream") != VIDEO_AUDIO_STREAM)
                     or not source.is_file() or entry.get("model") != asr.get("model")
                     or (entry.get("base_url") or "") != (asr.get("base_url") or "").rstrip("/")
                     or (asr["backend"] != "auto" and entry.get("backend") != canonical_asr(asr["backend"]))

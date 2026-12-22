@@ -5,6 +5,7 @@
 ## 运行约定
 
 - 先核对 `run_profile.json` 的 `tracks`。`source` 表示交付轨，`asr_input` 表示实际音源，`stem` 决定工作稿和成品文件名。同名轨自动分配稳定后缀。文件夹 `.` 仅指直属文件。对每个实际输入执行转写，避免整目录包含范围外文件。
+- 视频作为 `asr_input` 时，向转写脚本直接传原视频路径。确认后脚本用本机 FFmpeg 提取第一条音轨，再执行整轨或分段识别。复合 ASR、声道检测和补漏沿用相同音轨和时间基准。视频文件不进入 WAV-only 缓存流程。
 - API 地址和模型以已确认记录为准。转写 API 需要在确认时给出 `--asr-base-url`。临时 MP3 必须使用 `asr_prepared` 中带来源校验的文件。密钥由 `ASR_API_KEY`、`TRANSLATE_API_KEY` 和 `QC_API_KEY` 提供。MCP 路线使用确认的工具。复用 ASR 或 draft 停用 QC 后跳过对应的模型命令。
 - 分段转写在实际转写命令加 `--segment-sec 900 --overlap-sec 8`。翻译预演只写 `*.translate_plan.json`，QC 预演只写分块目录中的 `plan.json`。忽略旧 `.partial.json`。`--no-resume` 和 `--force` 跳过复用，另加 `--overwrite-edited` 才能备份并替换人工稿。
 - 旧版工程须按[开工确认](preflight_confirmation.md)重新锁定范围。导出前检查同名冲突，使用统一入口生成的完整轨道名。未登记来源的旧成品请先归档。只在用户确认并完成审校后交付。

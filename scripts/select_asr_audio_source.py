@@ -10,7 +10,8 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from media_inputs import audio_duration, collect_audio, duration_error
+from media_inputs import audio_duration, duration_error, is_video
+from scan_audio_scope import scan
 
 
 NO_SE_PATTERNS = [
@@ -143,12 +144,6 @@ def choose_preferred_no_se(candidates: list[AudioFile]) -> AudioFile:
     )[0]
 
 
-def iter_audio_files(root: Path) -> list[Path]:
-    if not root.exists():
-        raise FileNotFoundError(root)
-    return collect_audio(root, recursive=True)
-
-
 def rel(path: Path, base: Path) -> str:
     try:
         return path.resolve().relative_to(base.resolve()).as_posix()
@@ -156,14 +151,31 @@ def rel(path: Path, base: Path) -> str:
         return path.as_posix()
 
 
-def build_report(paths: list[Path], *, user_selected: Path | None = None, duration_tolerance: float = 0.02) -> dict:
+def build_report(paths: list[Path], *, user_selected: Path | None = None, duration_tolerance: float = 0.02,
+                 inventory: dict | None = None) -> dict:
     files: list[AudioFile] = []
     roots = [path.resolve() for path in paths]
-    common_base = roots[0] if len(roots) == 1 and roots[0].is_dir() else Path.cwd()
+    common_base = roots[0] if len(roots) == 1 else Path.cwd()
+    if common_base.is_file():
+        common_base = common_base.parent
 
     for root in roots:
-        for audio_path in iter_audio_files(root):
-            category, reason = classify(Path(rel(audio_path, common_base)))
+        if not root.exists():
+            raise FileNotFoundError(root)
+        scope = inventory if inventory is not None else scan(root)
+        base = root.parent if root.is_file() else root
+        if Path(scope["source_root"]) != base:
+            raise ValueError("Audio scope belongs to a different source directory")
+        for item in (item for folder in scope["folders"] for item in folder["files"]):
+            audio_path = base / item["path"]
+            duration = item["duration_sec"]
+            if is_video(audio_path):
+                # Matching a sidecar by name and length cannot establish video sync.
+                category, reason = "video", "embedded_audio"
+            else:
+                category, reason = classify(Path(rel(audio_path, common_base)))
+                if duration is None:
+                    duration = audio_duration(audio_path)
             files.append(
                 AudioFile(
                     path=rel(audio_path, common_base),
@@ -172,8 +184,8 @@ def build_report(paths: list[Path], *, user_selected: Path | None = None, durati
                     reason=reason,
                     extension=audio_path.suffix.lower(),
                     track_key=track_key(audio_path),
-                    size_bytes=audio_path.stat().st_size,
-                    duration_seconds=audio_duration(audio_path),
+                    size_bytes=item["size_bytes"],
+                    duration_seconds=duration,
                 )
             )
 
@@ -189,7 +201,8 @@ def build_report(paths: list[Path], *, user_selected: Path | None = None, durati
     ]
     by_key: defaultdict[str, list[AudioFile]] = defaultdict(list)
     for item in files:
-        by_key[item.track_key].append(item)
+        if item.category != "video":
+            by_key[item.track_key].append(item)
 
     selected_files: list[SelectedAsrFile] = []
     unmatched_no_se: list[dict] = []
@@ -277,6 +290,9 @@ def build_report(paths: list[Path], *, user_selected: Path | None = None, durati
             "No-SE audio was detected, but no regular counterpart with the same normalized track name was found. Prefer it only after verifying it is the intended full track and not a cropped/preview/alternate file.",
             "No-SE is an ASR source preference only. Deliver final subtitles to the configured final_subtitle_dir, normally the source ASMR work directory's subtitles folder.",
         ]
+    elif files and counts["video"] == len(files):
+        decision = "extract_video_audio"
+        notes = []
     elif files:
         decision = "no_no_se_detected"
         notes = ["No no-SE audio variant was detected. Use the best available main audio source for ASR."]

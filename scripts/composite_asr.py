@@ -13,7 +13,7 @@ from struct import iter_unpack, pack
 
 import detect_channel_activity as activity
 from chat_provider import NoRedirect
-from media_inputs import local_url
+from media_inputs import local_url, run_ffmpeg_pcm
 from subtitle_io import checked_srt
 from track_scope import check_subtitles
 from workflow_io import digest, file_digest, read_json, write_json
@@ -253,7 +253,7 @@ def run(root, profile, files):
                         raise RuntimeError("ffmpeg unavailable")
                     audio = compressed
                 pcm = work / "stereo.wav"
-                activity.run_ffmpeg_pcm(audio, pcm)
+                run_ffmpeg_pcm(audio, pcm)
                 rows = evidence["tracks"].get(stem, {}).get("items", [])
                 results[stem] = analyze(folder, work, pcm, ja, rows, model, inputs["audio"][stem])
         except (ImportError, RuntimeError, subprocess.SubprocessError, OSError, KeyError) as exc:

@@ -5,7 +5,7 @@ import math
 from datetime import timedelta
 from pathlib import Path
 
-from media_inputs import collect_audio
+from media_inputs import asr_audio, collect_audio, is_video, VIDEO_AUDIO_STREAM
 from preflight_gate import add_preflight_args, enforce_preflight
 from subtitle_io import checked_srt, compose_srt_text, Subtitle
 from track_scope import inputs_for
@@ -109,7 +109,10 @@ def run_transcription(args, backend, transcribe) -> int:
             raise SystemExit("Additional ASR inputs must be audio files")
         inputs.append(Path(extra))
     for audio in inputs:
-        audio = audio.resolve()
+        resolved = audio.resolve()
+        if is_video(audio) != is_video(resolved):
+            raise SystemExit(f"Inconsistent video file extension for linked input: {audio}")
+        audio = resolved
         stems = authorize_audio(profile, audio, out)
         if not stems or names.intersection(stems):
             raise SystemExit(f"Out-of-scope or ambiguous audio input: {audio}")
@@ -129,7 +132,8 @@ def run_transcription(args, backend, transcribe) -> int:
         source_hash = audio_hash
         if audio.is_relative_to(Path(profile["_preflight_profile_root"]) / "asr_prepared"):
             source_hash = read_json(audio.parent / "segments.json")["source_sha256"]
-        key = digest([2, audio_hash, source_hash, backend, options])
+        video = {"video_stream": VIDEO_AUDIO_STREAM} if is_video(audio) else {}
+        key = digest([2, audio_hash, source_hash, backend, {**options, **video}])
         output_key = digest([key, "join-v2"]) if args.segment_sec else key
         result = None
         for stem in stems:
@@ -146,11 +150,12 @@ def run_transcription(args, backend, transcribe) -> int:
                 if raw.is_file() and previous.get("json_sha256") == file_digest(raw):
                     result = read_json(raw)
             if result is None:
-                if args.segment_sec:
-                    from asr_segments import transcribe_windows
-                    result = transcribe_windows(audio, out / "chunks" / stem / key, args, transcribe, checked_segments)
-                else:
-                    result = transcribe(audio)
+                with asr_audio(audio, Path(profile["_preflight_profile_root"])) as source:
+                    if args.segment_sec:
+                        from asr_segments import transcribe_windows
+                        result = transcribe_windows(source, out / "chunks" / stem / key, args, transcribe, checked_segments)
+                    else:
+                        result = transcribe(source)
             text = render_result(result)
             if old_hash != (file_digest(srt) if srt.exists() else None):
                 raise SystemExit(f"ASR changed during transcription: {srt}")
@@ -161,6 +166,7 @@ def run_transcription(args, backend, transcribe) -> int:
             write_text_atomic(srt, text)
             manifest["entries"][str(srt)] = {
                 "audio": {"path": str(audio), "sha256": audio_hash}, "signature": output_key, "backend": backend,
+                **video,
                 "segment_sec": args.segment_sec, "overlap_sec": args.overlap_sec,
                 "join_version": 2, "join_review": result.get("join_review", []),
                 "source_sha256": source_hash, "model": args.model, "base_url": getattr(args, "base_url", ""), "status": "success",

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import math
-import shutil
 import struct
 import subprocess
 import sys
@@ -14,6 +13,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+from media_inputs import run_ffmpeg_pcm
 from subtitle_io import format_srt_timestamp, parse_srt_text
 from workflow_io import file_digest, write_json
 
@@ -45,29 +45,6 @@ def dbfs(rms: int) -> float:
 
 def format_time(seconds: float) -> str:
     return format_srt_timestamp(timedelta(seconds=max(0.0, seconds))).replace(",", ".")
-
-
-def run_ffmpeg_pcm(audio_path: Path, output: Path) -> None:
-    if not shutil.which("ffmpeg"):
-        raise RuntimeError("ffmpeg is required for channel activity detection")
-    command = [
-        "ffmpeg",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        audio_path.as_posix(),
-        "-vn",
-        "-ac",
-        "2",
-        "-ar",
-        "16000",
-        "-sample_fmt",
-        "s16",
-        "-y",
-        output.as_posix(),
-    ]
-    subprocess.run(command, check=True)
 
 
 def read_pcm_frames(path: Path, *, frame_seconds: float) -> tuple[list[tuple[float, float, int, int]], float]:

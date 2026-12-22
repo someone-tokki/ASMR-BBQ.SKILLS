@@ -75,12 +75,32 @@ def render(project_root: Path, source_root: Path, scope: dict[str, Any], source:
         f"- 音源扫描结论：{source_decision}",
         f"- 环境检测结论：{env_summary}",
     ]
+    files = [item for folder in scope.get("folders", []) for item in folder.get("files", [])]
+    videos = [item for item in files if "audio_stream_count" in item]
+    if videos:
+        recommendation_lines.append("- 视频转写时用 FFmpeg 在本机提取第一条音轨，只将音频交给识别模型。")
+        if any(check.get("name") == "ffmpeg" and check.get("status") != "OK" for check in env.get("checks", [])):
+            recommendation_lines.append("- 未找到 ffmpeg。新转写视频前请先安装，复用已有日文稿可跳过。")
+        for item in videos:
+            count = item["audio_stream_count"]
+            label = f"{count} 条音轨" if count is not None else "未找到 ffprobe，音轨待核对"
+            recommendation_lines.append(f"  - 视频 `{item['path']}`（{label}）")
+    for item in scope.get("skipped_videos", []):
+        reason = "没有音轨" if item["reason"] == "no_audio_stream" else "无法读取音轨，请检查文件"
+        recommendation_lines.append(f"- 已跳过视频 `{item['path']}`（{reason}）")
     for item in recommended:
         if isinstance(item, dict):
             recommendation_lines.append(f"- 推荐 ASR 候选：{item.get('path', '')}（requires_review={item.get('requires_review', False)}）")
     recommendation_lines.extend(f"- {note}" for note in source_notes[:3])
 
     no_audio = scope.get("audio_file_count") == 0
+    has_wav = any(item.get("extension") in {".wav", ".wave"} for item in files)
+    if no_audio:
+        wav_prompt = "复用日文稿时不适用。"
+    elif not has_wav:
+        wav_prompt = "未发现原始 WAV，视频提取的临时音频也无需选择 WAV 策略。" if videos else "未发现原始 WAV，本项不适用。"
+    else:
+        wav_prompt = "若没有可用的原生 MP3，选直接使用 WAV（`original_wav`）或转临时 MP3（`mp3_cache`）。复用日文稿或已有匹配 MP3 时不适用。"
     if no_audio:
         asr_options = [
             "- **主 ASR** 有完整日文稿时选复用（`reuse_existing`）。如需新转写，请补充原音后重新扫描。",
@@ -110,7 +130,7 @@ def render(project_root: Path, source_root: Path, scope: dict[str, Any], source:
             "",
             "## 1. 翻译范围（scope）",
             ("复用已有日文稿时选择全部（`all`）。" if no_audio else
-             "选择全部、文件夹编号或名称、具体音频文件。试听、DLC、EX 和 bonus 不会被自动跳过。"),
+             "选择全部、文件夹编号或名称、具体音频或视频文件。试听、DLC、EX 和 bonus 不会被自动跳过。"),
             "",
             "## 2. 精度模式（quality_mode）",
             "- `standard` 日常推荐，动态分块和两轮质检。",
@@ -135,8 +155,7 @@ def render(project_root: Path, source_root: Path, scope: dict[str, Any], source:
             "选择 `vtt`、`srt` 或 `both`（两种都要）。",
             "",
             "## 7. 条件性 WAV-only 策略（wav_only_asr_strategy）",
-            ("复用日文稿时不适用。" if no_audio else
-             "若没有可用的原生 MP3，选直接使用 WAV（`original_wav`）或转临时 MP3（`mp3_cache`）。复用日文稿或已有匹配 MP3 时不适用。"),
+            wav_prompt,
             "",
             "## 对话回复示例（请替换方括号里的内容）",
             "```text",
@@ -146,7 +165,7 @@ def render(project_root: Path, source_root: Path, scope: dict[str, Any], source:
             "4. 翻译用 [HTTP 后端、模型、地址]",
             "5. 质检用 [HTTP 后端、模型、地址]，两轮，疑难句允许有限推理（budget）",
             "6. vtt",
-            "7. 不适用" if no_audio else "7. 直接使用 WAV",
+            "7. 直接使用 WAV" if has_wav else "7. 不适用",
             "```",
             "日常流程可选 standard，省略复合 ASR 和疑难句推理，其他项目照常填写。",
             "",

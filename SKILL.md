@@ -1,6 +1,6 @@
 ---
 name: asmr-subtitle-translator
-description: Use this skill when an agent needs to create, translate, QC, validate, or package Japanese ASMR subtitles into natural Simplified Chinese subtitles, including projects with or without scripts, ASR alignment, risk scanning, readability checks, mandatory model QC, output format selection, and Windows/WSL/Ollama compatibility.
+description: Use this skill to create, translate, QC, validate, or package natural Simplified Chinese subtitles for Japanese ASMR audio and video, including automatic video soundtrack extraction, projects with or without scripts, ASR alignment, risk scanning, readability checks, model QC, output format selection, and Windows/WSL/Ollama compatibility.
 ---
 
 # ASMR Subtitle Translator
@@ -40,6 +40,7 @@ Use this skill to run an agent-led Japanese ASMR subtitle workflow. The agent is
 - Keep work artifacts under `PROJECT_ROOT` in named subfolders/files such as `asr_current/`, `srt_work/`, `qc_report.json`, and `project_config.json`. Keep deliverable subtitles under `FINAL_SUBTITLE_DIR`, which defaults to `$SOURCE_PROJECT_DIR/subtitles/`.
 - Before ASR or translation, scan the source work folder for all target audio folders with `scripts/scan_audio_scope.py`. Include the discovered folders in the single consolidated preflight questionnaire after all read-only discovery is complete; do not ask scope as a standalone early question. Do not skip audio merely because its filename lacks a main-story number, has a promo/trial/DLC label, or appears outside the main audio folder. Process all discovered audio only when the user confirms `all`; otherwise honor the selected folders/files recorded in `run_profile.json`.
 - Treat macOS AppleDouble files whose basename starts with `._` as metadata, never as audio, subtitles, or candidate inputs. Scanners, ASR source selection, WAV-only resolution, cache preparation, and ASR runners must ignore them; never ask the user to decide how to process one.
+- For video ASMR, pass the original file or mixed work folder to `scripts/asmr_subtitle.py run ... --interactive`. A single file limits discovery to that file and uses its parent as the work folder. Review skipped videos and multiple audio streams in preflight. The default is the first audio stream. For new ASR, the shared runner extracts temporary stereo audio locally with FFmpeg after authorization. Keep the original video as the confirmed input and timing reference. Do not submit video bytes to a model, substitute a similarly named audio release, or count the temporary WAV as WAV-only. See [video input](docs/cli_design.md).
 - Treat `$PROJECT_ROOT/model_profile.json` as the user-editable stage model preference file. It may specify separate backend/base_url/model values for ASR, translation, and QC. It is not a secrets file; never store API keys in it.
 - Use scripts for checks instead of relying on eyeballing.
 - Use `scripts/subtitle_io.py` for local SRT parsing/composition; core workflow scripts should not require the third-party `srt` package.
