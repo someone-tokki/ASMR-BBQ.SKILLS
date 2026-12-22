@@ -310,7 +310,9 @@ def resume(root, args, state=None):
                 return
             raise SystemExit(f"Use the confirmed MCP tool {config['tool']} for {action}. "
                              "Supply paired subtitles or qc_report.json with --accept-mcp-report.")
-        tool("prepare_model_stage", root, action, "--require-non-thinking", "--json-out", root / f"{action}_stage.json")
+        switch = ["--no-omlx-switch"] if args.no_omlx_switch else ["--switch-timeout", args.switch_timeout]
+        tool("prepare_model_stage", root, action, "--require-non-thinking", *switch,
+             "--json-out", root / f"{action}_stage.json")
         if action == "translate":
             for name in state["affected_tracks"]:
                 tool("translate_srt_omlx", ja / (name + ".ja.asr.srt"), zh / (name + ".zh.srt"), "--project-root", root)
@@ -368,6 +370,8 @@ def main():
             sub.add_argument("--interactive", action="store_true", required=True)
             sub.add_argument("--answers", type=Path)
         if action == "resume":
+            sub.add_argument("--switch-timeout", type=float, default=120, help="Time budget for local oMLX changes in seconds")
+            sub.add_argument("--no-omlx-switch", action="store_true", help="Skip explicit oMLX model loading and unloading")
             sub.add_argument("--segment-sec", type=float, default=0)
             sub.add_argument("--overlap-sec", type=float)
             sub.add_argument("--archive-review", action="store_true", help="Preserve an obsolete QC round before rerunning")

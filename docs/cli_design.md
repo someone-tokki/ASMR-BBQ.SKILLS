@@ -69,6 +69,23 @@ python scripts/asmr_subtitle.py resume "$WORK_DIR" --until-review
 | 翻译标签变更 | 重新规划 QC，按块检查缓存 |
 | 再次更改已预演的决定 | 原预演失效，重新运行无参数的 `resume` 并查看差异 |
 
+## 本机 oMLX 切换
+
+通常直接运行 `resume` 即可。统一入口在翻译和 QC 前调用 `prepare_model_stage.py`。它先核对已确认的模型和本机服务，再根据实际加载状态处理识别转翻译、翻译转 QC、QC 后重译等情况。模型切换和 Flash 速度检查分别计时。
+
+- 仅对已确认的版本 2 工程、本机回环地址、`/v1` 路径和明确标记为 oMLX 的目标模型启用。同一服务的别名指向同一个已加载模型时直接复用。
+- 工程内的 `model_stage_state.json` 保存上次使用的阶段和确认配置摘要。旧项目可根据匹配的翻译探测报告恢复上一阶段。若缺少可靠记录，脚本不会猜测该卸载哪个模型。
+- 卸载前检查模型是否固定，以及服务有无正在运行、排队或加载的任务。服务忙时等待，超过时限会停在当前步骤。共享服务随时可能接到新请求，建议用 `--no-omlx-switch` 禁用显式加载和卸载。
+- 查看 `subtitle_project/translate_stage.json` 或 `qc_stage.json` 中的 `omlx_switch`。`released` 表示已确认释放，`ready` 表示目标模型已加载，`protected_previous` 表示保留固定或状态不明确的模型。`management_unavailable` 表示服务没有开放管理接口，此时仍需通过常规聊天探测。
+- 模型加载接口返回 409、500 或 503 时，会重新核对状态，最多补发一次加载请求。遇到 507 时请检查可用内存和固定模型。排除问题后直接续跑，已完成的译稿继续保留。
+
+如果模型很大，可以延长等待时间。两个参数也可直接传给 `prepare_model_stage.py`。
+
+```bash
+python scripts/asmr_subtitle.py resume "$WORK_DIR" --switch-timeout 240
+python scripts/asmr_subtitle.py resume "$WORK_DIR" --no-omlx-switch
+```
+
 ## 恢复与审核
 
 - ASR 按确认清单分配文件名。同名轨道会加稳定后缀。默认整轨处理。长音频可在 ASR 步骤执行下列命令，中断后用相同参数恢复。

@@ -10,6 +10,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from chat_provider import open_request
 from workflow_io import now_utc, write_json
 
 
@@ -27,7 +28,7 @@ def request_json(url: str, *, api_key: str, payload: dict[str, Any], timeout: fl
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as response:
+    with open_request(req, timeout) as response:
         raw = response.read().decode("utf-8", errors="replace")
     return json.loads(raw) if raw.strip() else {}
 

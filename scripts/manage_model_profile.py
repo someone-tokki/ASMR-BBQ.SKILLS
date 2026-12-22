@@ -165,20 +165,26 @@ def merge_run_profile(profile: dict[str, Any], run_profile: dict[str, Any]) -> d
     return profile
 
 
+def confirmed_run(project_root: Path):
+    if not run_profile_path(project_root).exists():
+        return None
+    from check_preflight import load_profile as load_run, validate
+    run = load_run(project_root)
+    if not run.get("confirmed"):
+        return None
+    errors = validate(run, "all")
+    if errors:
+        raise SystemExit(", ".join(errors))
+    return run
+
+
 def load_effective_profile(project_root: Path, from_config=True, from_run_profile=True):
     profile = load_profile(project_root)
     cfg = config_path(project_root)
     if from_config and cfg.exists():
         profile = merge_project_config(profile, read_json(cfg))
-    path = run_profile_path(project_root)
-    if from_run_profile and path.exists():
-        from check_preflight import load_profile as load_run, validate
-        run = load_run(project_root)
-        if run.get("confirmed"):
-            errors = validate(run, "all")
-            if errors:
-                raise SystemExit(", ".join(errors))
-            profile = merge_run_profile(profile, run)
+    if from_run_profile and (run := confirmed_run(project_root)):
+        profile = merge_run_profile(profile, run)
     return profile
 
 

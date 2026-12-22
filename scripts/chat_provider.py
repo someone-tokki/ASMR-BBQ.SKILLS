@@ -16,6 +16,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def open_request(req, timeout):
+    handlers = [NoRedirect()]
+    if local_url(req.full_url):
+        handlers.append(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(*handlers).open(req, timeout=timeout)
+
+
 def post_json(url: str, api_key: str, payload: dict, timeout: int) -> dict:
     req = urllib.request.Request(
         url,
@@ -26,10 +33,7 @@ def post_json(url: str, api_key: str, payload: dict, timeout: int) -> dict:
         },
     )
     try:
-        handlers = [NoRedirect()]
-        if local_url(url):
-            handlers.append(urllib.request.ProxyHandler({}))
-        with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as response:
+        with open_request(req, timeout) as response:
             return json.loads(response.read())
     except urllib.error.HTTPError as exc:
         model = str(payload.get("model") or "")

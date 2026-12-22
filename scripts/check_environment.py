@@ -57,6 +57,7 @@ REQUIRED_SCRIPTS = [
     "manage_shared_corpus_review.py",
     "media_inputs.py",
     "memory_commands.py",
+    "omlx_switch.py",
     "preflight_gate.py",
     "prepare_asr_audio_cache.py",
     "prepare_channel_recovery.py",

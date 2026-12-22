@@ -191,14 +191,16 @@ ASR must use a Whisper-class model through `/audio/transcriptions` or the Python
 Before translation, mandatory QC, or any additional QC refinement, run `scripts/prepare_model_stage.py` for the target chat stage. This is separate from Preflight: Preflight confirms which models the run intends to use; model-stage preparation confirms the target local model is reachable and can answer right now. If translation and QC use different models, the QC stage check is a hard gate:
 
 ```bash
-python scripts/prepare_model_stage.py "$PROJECT_ROOT" translate --previous-stage asr --from-config
-python scripts/prepare_model_stage.py "$PROJECT_ROOT" qc --previous-stage translate --from-config
+python scripts/prepare_model_stage.py "$PROJECT_ROOT" translate --from-config
+python scripts/prepare_model_stage.py "$PROJECT_ROOT" qc --from-config
 ```
+
+For a confirmed local oMLX project, the stage check uses the last recorded stage to release its idle, unpinned model on the same server, waits for release and loads the confirmed target before chat or Flash checks. See [CLI controls](docs/cli_design.md). Use `--previous-stage` only to specify a verified previous stage. Avoid guessing from workflow order. Use `--no-omlx-switch` on shared servers to leave residency to the backend. Preserve unrelated and pinned models. If switching fails, inspect `omlx_switch` in the stage report and resume after resolving the reported problem.
 
 When the selected translation model is Qwen3.x, reasoning-class, unknown, or newly configured, add behavior probing before bulk work:
 
 ```bash
-python scripts/prepare_model_stage.py "$PROJECT_ROOT" translate --previous-stage asr --from-config --probe-behavior --require-non-thinking --json-out "$PROJECT_ROOT/model_stage_translate.json"
+python scripts/prepare_model_stage.py "$PROJECT_ROOT" translate --from-config --probe-behavior --require-non-thinking --json-out "$PROJECT_ROOT/model_stage_translate.json"
 ```
 
 If behavior probing reports `too_slow_reasoning_model`, `no_thinking_not_effective`, blank responses, or unstable JSON, stop and recommend a non-reasoning instruct model instead of trying to solve the problem only by changing chunk size. If it reports `model_not_found`, use the exact model id from `/models`. If it reports `model_load_failed` or the backend logs show weight shape/architecture errors, treat that as a backend/model compatibility failure, not as proof that no-thinking controls broke all reasoning models. If plain requests work but `no_thinking_payload_rejected` appears, then the backend/model does not accept this Skill's no-thinking payload and must not be used for structured subtitle work until the payload is adapted.
@@ -212,7 +214,7 @@ python scripts/resolve_chunk_profile.py "$PROJECT_ROOT" qc --model-stage-report 
 
 Use the resulting `defaults` as upper bounds for `--target-chars`, `--hard-chars`, chunk sizes, halo/context, QC tier, worker count, and reasoning token budget. Semantic continuity remains primary; model-aware profiles must not fragment ASMR dialogue mechanically.
 
-If the stage check reports `FAIL`, stop before the model call. HTTP 500 from `/chat/completions` commonly means the previous stage model still occupies memory, the target model failed to load or is too large, the backend cannot hot-switch from the request `model` field, the model id is wrong, or the service needs a manual reload/restart. When a plain minimal request and a no-thinking request both fail with the same 5xx, diagnose model/backend loading before blaming the no-thinking prompt controls. Ask the user to release/unload the previous model or manually switch/load the target model, then rerun the stage check. Do not keep blind-retrying, and do not substitute the agent's own model.
+If the stage check reports `FAIL`, stop before production. Inspect the failed operation, model id, management permissions, active jobs, pinning and available memory. When a plain minimal request and a no-thinking request both fail with the same 5xx, diagnose model loading first. Rerun the stage check after resolving the cause. Never substitute the agent's own model.
 
 Model invocation discipline: when a workflow step says translation, mandatory model QC, or optional QC refinement, the agent must call either the resolved configured model endpoint through the relevant script or the explicitly confirmed MCP tool. The agent's own reasoning model is not a substitute for configured model QC, including second and later refinement rounds. The agent may orchestrate commands, read reports, compare evidence, and apply accepted corrections, but it must not silently replace `scripts/qc_srt_omlx.py`, the configured `/chat/completions` QC model, or the selected MCP QC tool with self-QC. If the configured route is unavailable, stop and report the missing service or ask for a backend change; do not "helpfully" continue by using the agent model as the QC model.
 

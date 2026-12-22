@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 
 from asr_resume import add_asr_args, DEFAULT_PROMPT, run_transcription
+from omlx_switch import remember
 
 
 def multipart_body(fields: dict[str, str], file_field: str, file_path: Path) -> tuple[bytes, str]:
@@ -77,9 +78,14 @@ def main() -> int:
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--backend-label", default="local-asr-api", help="Compatibility flag. Authorization uses the actual backend.")
     args = parser.parse_args()
-    return run_transcription(args, "local-asr-api", lambda path: transcribe(
-        path, base_url=args.base_url, api_key=args.api_key, model=args.model, language=args.language,
-        timeout=args.timeout, prompt=args.prompt))
+
+    def recognize(path):
+        result = transcribe(path, base_url=args.base_url, api_key=args.api_key, model=args.model,
+                            language=args.language, timeout=args.timeout, prompt=args.prompt)
+        remember(Path(args.project_root), args.run_profile, "asr")
+        return result
+
+    return run_transcription(args, "local-asr-api", recognize)
 
 
 if __name__ == "__main__":

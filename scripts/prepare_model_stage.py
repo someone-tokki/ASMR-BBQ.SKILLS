@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -12,7 +13,9 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from manage_model_profile import load_effective_profile, resolve_stage
+import omlx_switch
+from chat_provider import open_request
+from manage_model_profile import confirmed_run, load_effective_profile, merge_run_profile, resolve_stage
 from workflow_io import api_key, now_utc, write_json
 
 
@@ -52,7 +55,7 @@ def request_json(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as response:
+    with open_request(req, timeout) as response:
         raw = response.read().decode("utf-8", errors="replace")
     if not raw.strip():
         return {}
@@ -103,17 +106,12 @@ def stage_switch_check(target: dict[str, Any], previous: dict[str, Any] | None) 
     target_model = target.get("model", "")
     previous_base_url = previous.get("base_url", "")
     target_base_url = target.get("base_url", "")
-    if previous_model == target_model and previous_base_url == target_base_url:
+    if previous_model == target_model and previous_base_url.rstrip("/") == target_base_url.rstrip("/"):
         return Check("stage_switch", "OK", "Target stage uses the same chat model and base URL as the previous stage.")
     return Check(
         "stage_switch",
-        "WARN",
+        "OK",
         f"Switching from {previous.get('stage')} model '{previous_model}' to {target.get('stage')} model '{target_model}'.",
-        (
-            "If the local backend cannot keep both models loaded, release/unload the previous stage model "
-            "or manually load the target stage model before continuing. HTTP 500 commonly means the previous "
-            "model still occupies memory, the target model cannot fit, or the backend cannot hot-switch models."
-        ),
     )
 
 
@@ -264,6 +262,8 @@ def main() -> int:
     parser.add_argument("--ignore-run-profile", action="store_false", dest="from_run_profile", help="Do not read run_profile.json.")
     parser.add_argument("--api-key", default="", help="Optional API key for OpenAI-compatible local services.")
     parser.add_argument("--timeout", type=float, default=20.0)
+    parser.add_argument("--switch-timeout", type=float, default=120.0, help="Total seconds for local oMLX unload and load")
+    parser.add_argument("--no-omlx-switch", action="store_true", help="Leave model residency entirely to the server")
     parser.add_argument("--skip-api", action="store_true", help="Only resolve config; do not call /models or /chat/completions.")
     parser.add_argument("--probe-chat", action="store_true", help="Compatibility no-op; chat probe runs by default unless --skip-chat-probe is set.")
     parser.add_argument("--skip-chat-probe", action="store_true", help="Call /models only; skip the tiny chat completion probe.")
@@ -276,11 +276,21 @@ def main() -> int:
     args = parser.parse_args()
 
     root = Path(args.project_root)
-    profile = load_effective_profile(root, args.from_config, args.from_run_profile)
+    if not math.isfinite(args.switch_timeout) or args.switch_timeout <= 0:
+        parser.error("--switch-timeout must be finite and positive")
+    run = confirmed_run(root) if args.from_run_profile else None
+    profile = load_effective_profile(root, args.from_config, False)
+    if run:
+        profile = merge_run_profile(profile, run)
     target = resolve_stage(profile, args.stage)
     args.api_key = api_key(args.stage, args.api_key, profile)
-    previous_stage = args.previous_stage or ("translate" if args.stage == "qc" else "")
-    previous = resolve_stage(profile, previous_stage) if previous_stage else None
+    managed = bool(run and run.get("version") == 2 and not args.no_omlx_switch)
+    previous_stage = args.previous_stage or (omlx_switch.last_stage(root, run) if managed else None)
+    if previous_stage == "composite_asr":
+        previous = {**run["composite_asr"], "stage": previous_stage, "interface": "/audio/transcriptions"}
+    else:
+        previous = resolve_stage(profile, previous_stage) if previous_stage else None
+    switch_events = []
     checks: list[Check] = []
     next_actions: list[str] = []
 
@@ -313,6 +323,7 @@ def main() -> int:
         checks.append(Check("api_probe", "WARN", "Skipped live API checks by request."))
     elif can_probe:
         models_url = endpoint(str(target["base_url"]), "/models")
+        data = {}
         try:
             data = request_json(models_url, api_key=args.api_key, timeout=args.timeout)
             ids = model_ids(data)
@@ -346,7 +357,7 @@ def main() -> int:
             checks.append(
                 Check(
                     "models_endpoint",
-                    "FAIL" if exc.code >= 500 else "WARN",
+                    "FAIL" if exc.code >= 500 or exc.code in (401, 403) else "WARN",
                     f"/models returned HTTP {exc.code}.",
                     detail or "The local service did not provide a readable error body.",
                 )
@@ -354,6 +365,21 @@ def main() -> int:
         except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
             checks.append(Check("models_endpoint", "FAIL", "Could not reach /models.", str(exc)))
             next_actions.append("Start or repair the configured local OpenAI-compatible service, then rerun this stage check.")
+
+        if (managed and not args.skip_chat_probe and not any(c.status == "FAIL" for c in checks)
+                and omlx_switch.supported(target, data)):
+            try:
+                omlx_switch.prepare(request_json, target, previous, args.api_key, args.switch_timeout, switch_events)
+                if "ready" in switch_events:
+                    checks.append(Check("omlx_switch", "OK", "oMLX 已确认目标模型就绪。", ", ".join(switch_events)))
+                else:
+                    checks.append(Check("omlx_switch", "WARN", "模型管理接口不可用或映射不明确，继续常规探测。",
+                                        ", ".join(switch_events)))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                detail = f"HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else str(exc)
+                checks.append(Check("omlx_switch", "FAIL", f"oMLX 模型切换失败，尚未开始{args.stage}。",
+                                    ", ".join([*switch_events, detail])))
+                next_actions.append("检查 oMLX 正在处理的请求、固定模型、内存上限及模型管理权限，然后用 resume 重试。")
 
         flash = profile["stages"][args.stage].get("flash")
         if flash and not args.skip_chat_probe and not any(c.status == "FAIL" for c in checks):
@@ -401,7 +427,7 @@ def main() -> int:
             except (urllib.error.URLError, TimeoutError, OSError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
                 checks.append(Check("chat_probe", "FAIL", "Could not reach /chat/completions.", str(exc)))
                 next_actions.append("Start or repair the configured chat service before running this stage.")
-        else:
+        elif args.skip_chat_probe:
             checks.append(Check("chat_probe", "WARN", "Skipped /chat/completions probe by request."))
 
         should_probe_behavior = bool(args.probe_behavior or target.get("behavior_probe_required"))
@@ -430,6 +456,8 @@ def main() -> int:
         checks.append(Check("api_probe", "FAIL", "Skipped live API checks because stage config is incomplete."))
 
     status = "FAIL" if any(check.status == "FAIL" for check in checks) else ("WARN" if any(check.status == "WARN" for check in checks) else "OK")
+    if run and not args.skip_api and not args.skip_chat_probe and status != "FAIL":
+        omlx_switch.remember(root, run, args.stage)
     report = {
         "schema_version": 1,
         "created_at": now_utc(),
@@ -437,6 +465,7 @@ def main() -> int:
         "status": status,
         "target": target,
         "previous": previous,
+        "omlx_switch": switch_events,
         "checks": [asdict(check) for check in checks],
         "next_actions": next_actions,
     }

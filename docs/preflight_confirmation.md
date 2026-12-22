@@ -141,22 +141,22 @@ python scripts/check_preflight.py "$PROJECT_ROOT" --stage translate
 python scripts/check_preflight.py "$PROJECT_ROOT" --stage qc
 ```
 
-`check_preflight.py` 只确认本轮选择已经落盘；进入翻译或 QC 这种 chat 模型阶段前，还要确认当前本地后端真的能调用目标模型：
+`check_preflight.py` 确认本轮选择已经落盘。进入翻译或 QC 前，按当前阶段执行对应的就绪检查。统一入口会自动执行该检查，使用独立脚本时请在该阶段开始时运行下方对应的一条命令。
 
 ```bash
-python scripts/prepare_model_stage.py "$PROJECT_ROOT" translate --previous-stage asr --from-config
-python scripts/prepare_model_stage.py "$PROJECT_ROOT" qc --previous-stage translate --from-config
+python scripts/prepare_model_stage.py "$PROJECT_ROOT" translate --from-config
+python scripts/prepare_model_stage.py "$PROJECT_ROOT" qc --from-config
 ```
 
 如果翻译模型是 Qwen3.x、reasoning 类、未知模型或新接入模型，翻译前还要跑行为探测：
 
 ```bash
-python scripts/prepare_model_stage.py "$PROJECT_ROOT" translate --previous-stage asr --from-config --probe-behavior --require-non-thinking --json-out "$PROJECT_ROOT/model_stage_translate.json"
+python scripts/prepare_model_stage.py "$PROJECT_ROOT" translate --from-config --probe-behavior --require-non-thinking --json-out "$PROJECT_ROOT/model_stage_translate.json"
 ```
 
 探测发现 hidden thinking、空响应、JSON 不稳定或短请求也明显超时，就停止并建议换非 reasoning instruct 模型，不要只靠调 chunk 硬跑。如果报告 `model_not_found`，先用 `/models` 里的精确 id 修正配置。如果报告 `model_load_failed`，或后端日志出现权重 shape / 架构不兼容，按模型/后端加载失败处理，不要误判为 no-thinking 限制导致所有 reasoning 模型不可用。如果普通请求可用、只有 no-thinking 请求失败，才归类为 `no_thinking_payload_rejected`。
 
-如果翻译模型和 QC 模型不同，QC 前的阶段检查是硬门禁。HTTP 500 常见原因是上一阶段模型尚未释放显存/内存、目标 QC 模型加载失败或过大、本地后端不支持自动热切换、模型名不匹配，或服务需要手动重载/重启。此时停止并让用户释放/切换/加载模型后重试，不要改用 agent 自身模型做 QC。
+如果翻译模型和 QC 模型不同，QC 前必须通过阶段检查。本机 oMLX 默认按项目记录尝试释放上一阶段的空闲模型，再加载目标模型。若仍报 HTTP 500，查看[切换记录](cli_design.md)和后端日志，确认模型状态、权限及内存余量后续跑。不得改用 agent 自身模型做 QC。
 
 没有 confirmed `run_profile.json` 时，agent 必须停下询问。
 

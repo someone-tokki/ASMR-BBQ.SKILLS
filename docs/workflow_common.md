@@ -422,11 +422,10 @@ DLsite 音声自带字幕常见格式是 WebVTT。默认最终导出格式按 `.
    export ZH_DIR="$FINAL_SUBTITLE_DIR"
    ```
 
-   进入翻译前确认阶段切换：ASR 阶段已结束、`.ja.asr.srt` 已写入，当前服务已切换到翻译 chat 模型，`TRANSLATE_MODEL` 指向 chat 模型而不是 Whisper。若本地平台不能同时常驻 ASR 与翻译模型，先释放/卸载/切换 ASR 模型。随后用阶段检查确认当前模型真的能调用：
+   进入翻译前确认 ASR 已结束、`.ja.asr.srt` 已写入，`TRANSLATE_MODEL` 指向已确认的聊天模型。阶段检查可根据项目记录自动切换本机 oMLX 模型。仅在明确知道上一步实际用过的模型时，才使用 `--previous-stage` 覆盖自动判断。
 
    ```bash
    python scripts/prepare_model_stage.py "$PROJECT_ROOT" translate \
-     --previous-stage asr \
      --from-config \
      --json-out "$PROJECT_ROOT/model_stage_translate.json"
    ```
@@ -543,12 +542,11 @@ DLsite 音声自带字幕常见格式是 WebVTT。默认最终导出格式按 `.
 
    ```bash
    python scripts/prepare_model_stage.py "$PROJECT_ROOT" qc \
-     --previous-stage translate \
      --from-config \
      --json-out "$PROJECT_ROOT/model_stage_qc.json"
    ```
 
-   若返回 `FAIL`，不要运行 QC。HTTP 500 常见原因是上一阶段翻译模型仍占用显存/内存、QC 模型加载失败或过大、本地后端不支持按请求里的 `model` 自动热切换、模型名不匹配，或服务需要手动重载/重启。先让用户释放/卸载上一模型或在本地后端切到 QC 模型，再重跑阶段检查。
+   若返回 `FAIL`，先查看阶段报告中的 `omlx_switch` 和失败步骤。检查服务是否空闲、权限、固定模型和内存余量。修复后重跑阶段检查，通过后再运行 QC。详见[本机 oMLX 切换](cli_design.md)。
 
    随后解析 QC chunk 默认值。agent 后续命令应读取 `chunk_profile_qc.json` 的 `defaults.qc`，根据模型类别选择 light/deep chunk 大小、`context_halo`、`qc_tier` 和必要的 `reasoning_token_budget`：
 

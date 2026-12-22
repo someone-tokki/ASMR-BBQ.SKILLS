@@ -14,6 +14,7 @@ from struct import iter_unpack, pack
 import detect_channel_activity as activity
 from chat_provider import NoRedirect
 from media_inputs import local_url, run_ffmpeg_pcm
+from omlx_switch import remember
 from subtitle_io import checked_srt
 from track_scope import check_subtitles
 from workflow_io import digest, file_digest, read_json, write_json
@@ -142,10 +143,12 @@ class Recognizer:
     def __init__(self, cfg):
         self.cfg = cfg
         self.loaded = None
+        self.used_api = False
 
     def __call__(self, path):
         backend, model = self.cfg["backend"], self.cfg["model"]
         if backend == "local-asr-api":
+            self.used_api = True
             return recognize_api(path, self.cfg)
         if backend == "mlx_whisper":
             import mlx_whisper
@@ -260,4 +263,6 @@ def run(root, profile, files):
             raise ValueError(f"Composite ASR failed for {stem}. Check ffmpeg and {model.cfg['backend']}: {exc}") from exc
     if identity(profile, files, listening_report(root, files)) != inputs:
         raise ValueError("Composite ASR inputs changed during recognition")
+    if model.used_api:
+        remember(root, profile, "composite_asr")
     write_json(folder / "report.json", {"inputs": inputs, "tracks": results, "sha256": digest([inputs, results])})
