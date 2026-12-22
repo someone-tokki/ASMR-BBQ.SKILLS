@@ -17,21 +17,33 @@ def stage_config(run, stage):
     return run.get("composite_asr", {}) if stage == "composite_asr" else run["stages"].get(stage, {})
 
 
+def recent_stages(root, run):
+    path = root / STATE
+    if not path.is_file():
+        return []
+    record = read_json(path)
+    if record.get("profile_sha256") != run["profile_sha256"]:
+        return []
+    stages = [record.get("stage"), *record.get("other_servers", [])]
+    return [s for s in stages if s in ("asr", "composite_asr", "translate", "qc") and stage_config(run, s)]
+
+
 def remember(root: Path, run: dict, stage: str) -> None:
-    """Persist only the stage and the identity of its validated, frozen profile."""
-    config = stage_config(run, stage)
-    if run.get("version") == 2 and run.get("confirmed") and local_url(config.get("base_url", "")):
-        write_json(root / STATE, {"profile_sha256": run["profile_sha256"], "stage": stage})
+    """Keep the last stage per local server, without writing server URLs or credentials."""
+    base = stage_config(run, stage).get("base_url", "").rstrip("/")
+    if run.get("version") == 2 and run.get("confirmed") and local_url(base):
+        others = [s for s in recent_stages(root, run)
+                  if stage_config(run, s).get("base_url", "").rstrip("/") != base]
+        write_json(root / STATE, {"profile_sha256": run["profile_sha256"], "stage": stage,
+                                  "other_servers": others})
 
 
-def last_stage(root, run):
+def last_stage(root, run, base_url=None):
     path = root / STATE
     if path.is_file():
-        record = read_json(path)
-        stage = record.get("stage")
-        if (record.get("profile_sha256") == run["profile_sha256"]
-                and stage in ("asr", "composite_asr", "translate", "qc") and stage_config(run, stage)):
-            return stage
+        for stage in recent_stages(root, run):
+            if not base_url or stage_config(run, stage).get("base_url", "").rstrip("/") == base_url.rstrip("/"):
+                return stage
         return None
     # Older CLI projects may have already completed translation before a failed QC switch.
     report = root / "translate_stage.json"
@@ -39,6 +51,7 @@ def last_stage(root, run):
         data = read_json(report)
         cfg = stage_config(run, "translate")
         if (data.get("stage") == "translate" and data.get("status") in ("OK", "WARN")
+                and (not base_url or cfg.get("base_url", "").rstrip("/") == base_url.rstrip("/"))
                 and all(data.get("target", {}).get(k) == cfg.get(k) for k in ("model", "base_url", "backend"))
                 and any(c.get("name") in ("chat_probe", "behavior_probe") and c.get("status") == "OK"
                         for c in data.get("checks", []))):
@@ -50,7 +63,7 @@ def supported(target, listing):
     base = target["base_url"].rstrip("/")
     if not local_url(base) or urlsplit(base).path != "/v1":
         return False
-    if target["backend"] not in {"omlx", "auto", "openai-compatible", "local-api"}:
+    if target["backend"] not in {"omlx", "auto", "openai-compatible", "local-api", "local-asr-api"}:
         return False
     rows = listing.get("data")
     return isinstance(rows, list) and any(isinstance(row, dict) and row.get("id") == target["model"]

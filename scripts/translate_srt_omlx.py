@@ -22,6 +22,11 @@ from track_scope import check_subtitles
 from workflow_io import digest, file_digest, now_utc, read_json, write_json, write_text_atomic
 
 
+ASR_HINT = ("日文即使通顺，若有同音误听、漏词或与前后情节冲突的具体迹象，请标记 asr_uncertain。"
+            "疑似噪音误转写标记 possible_noise，疑似多人重叠标记 speaker_ambiguous。"
+            "只有中文措辞或指代不明确时不要请求复听。\n")
+
+
 ALLOWED_FLAGS = {
     "asr_uncertain",
     "adult_term",
@@ -114,6 +119,7 @@ def translate_chunk(
     reasoning_token_budget: int,
     hints=(),
     flash=None,
+    detect_asr=False,
 ) -> tuple[dict[int, str], dict[int, list[str]]]:
     user_payload = json.dumps(
         {
@@ -127,7 +133,7 @@ def translate_chunk(
     payload = {
         "model": model,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT + hint_prompt(hints)},
+            {"role": "system", "content": SYSTEM_PROMPT + (ASR_HINT if detect_asr else "") + hint_prompt(hints)},
             {
                 "role": "user",
                 "content": (
@@ -270,6 +276,9 @@ def main() -> int:
         hard_chars=args.hard_chars, halo=max(args.context_before, args.context_after))
     settings = {key: getattr(args, key) for key in [*PRESETS[args.preset], "model", "base_url", "reasoning_token_budget"]}
     settings.update(prompt=digest(SYSTEM_PROMPT), input_sha256=src_hash)
+    detect_asr = bool(profile.get("composite_asr"))
+    if detect_asr:
+        settings["asr_hint"] = digest(ASR_HINT)
     policy = profile["stages"]["translate"].get("flash")
     flash = Flash(policy, Path(args.project_root)) if policy else None
     if flash:
@@ -317,7 +326,8 @@ def main() -> int:
             def translate(items, left, right):
                 return translate_chunk(items, left, right, url=args.base_url + "/chat/completions",
                                        api_key=args.api_key, model=args.model, timeout=args.timeout,
-                                       reasoning_token_budget=args.reasoning_token_budget, hints=hints, flash=flash)
+                                       reasoning_token_budget=args.reasoning_token_budget, hints=hints, flash=flash,
+                                       detect_asr=detect_asr)
             if flash:
                 values, tags = {}, {}
                 for result, labels in split_request(translate, chunk.items, before, after):
@@ -343,7 +353,7 @@ def main() -> int:
     write_json(flags_path, flags)
     metrics = {"stage": "translate", "duration_sec": time.monotonic() - started, "chunks": len(chunks),
                "cached_chunks": sum(r["status"] == "cached" for r in manifest["chunks"]), "updated_at": now_utc()}
-    manifest.update(output_sha256=file_digest(out), status="complete", profile=metrics)
+    manifest.update(output_sha256=file_digest(out), flags_sha256=file_digest(flags_path), status="complete", profile=metrics)
     write_json(manifest_path, manifest)
     if args.profile:
         write_json(Path(args.profile), metrics)

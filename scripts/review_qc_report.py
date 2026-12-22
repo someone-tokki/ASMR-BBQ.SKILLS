@@ -3,14 +3,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
 import re
 import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from subtitle_io import checked_srt, format_srt_timestamp, Subtitle
-from workflow_io import file_digest, read_json, visible_files
+from workflow_io import digest, file_digest, read_json, visible_files, write_json, write_text_atomic
 
 
 HIGH_RISK_CATEGORIES = {"semantic", "omission", "hallucination", "terminology", "role_tone"}
@@ -271,6 +270,7 @@ def main() -> int:
     parser.add_argument("--zh-dir", help="Optional directory with matching *.zh.srt files.")
     parser.add_argument("--out", help="Write Markdown review template to this path. Defaults to stdout.")
     parser.add_argument("--json-out", help="Write normalized JSON review items to this path.")
+    parser.add_argument("--feedback-sha256", help="Verified secondary ASR report for this QC round")
     args = parser.parse_args()
 
     qc_path = Path(args.qc_report)
@@ -280,16 +280,29 @@ def main() -> int:
         zh_dir=Path(args.zh_dir) if args.zh_dir else None,
     )
     markdown = render_markdown(items, qc_path)
+    rows = [asdict(item) for item in items]
+    if args.feedback_sha256:
+        data = read_json(qc_path.parent / "composite_asr/qc.json")
+        if (data.get("sha256") != args.feedback_sha256 or data["inputs"]["qc"] != file_digest(qc_path)
+                or digest([data["inputs"], data["tracks"]]) != data["sha256"]):
+            raise ValueError("Secondary evidence changed before QC review")
+        markdown += "\n## 二次识别候选（请对照原音，未自动采纳）\n"
+        for row in rows:
+            stem = row["file"].removesuffix(".ja.asr.srt")
+            candidates = data["tracks"].get(stem, {}).get("windows", [])
+            relevant = [w for w in candidates if row["index"] in w["indexes"]]
+            if relevant:
+                row.update(asr_feedback_sha256=data["sha256"], asr_feedback=relevant)
+                for window in relevant:
+                    text = " / ".join(f"{k} {v}" for k, v in window.get("secondary", {}).items())
+                    markdown += (f"\n- {stem} #{row['index']} · {window['start']:.3f}–{window['end']:.3f} s · "
+                                 f"{window['decision']} {markdown_escape(text)}\n")
     if args.out:
-        out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(markdown, encoding="utf-8")
+        write_text_atomic(Path(args.out), markdown)
     else:
         print(markdown, end="")
     if args.json_out:
-        json_out = Path(args.json_out)
-        json_out.parent.mkdir(parents=True, exist_ok=True)
-        json_out.write_text(json.dumps([asdict(item) for item in items], ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        write_json(Path(args.json_out), rows)
     print_summary(items)
     return 0
 

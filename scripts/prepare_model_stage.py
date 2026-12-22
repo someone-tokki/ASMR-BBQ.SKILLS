@@ -289,7 +289,7 @@ def main() -> int:
     target = resolve_stage(profile, args.stage)
     args.api_key = api_key(args.stage, args.api_key, profile)
     managed = bool(run and run.get("version") == 2 and not args.no_omlx_switch)
-    previous_stage = args.previous_stage or (omlx_switch.last_stage(root, run) if managed else None)
+    previous_stage = args.previous_stage or (omlx_switch.last_stage(root, run, target.get("base_url")) if managed else None)
     if previous_stage == "composite_asr":
         previous = {**run["composite_asr"], "stage": previous_stage, "interface": "/audio/transcriptions"}
     else:

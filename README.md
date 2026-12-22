@@ -51,7 +51,7 @@ python scripts/asmr_subtitle.py run "/path/to/本篇.mp4" --interactive
 
 ## Flash 和复合 ASR
 
-在开工确认单中选择 `flash` 可启用批量短句翻译和两轮质检。复合 ASR 在所有模式中单独开启，只用第二模型复听疑点，保留日文主稿。配置与跨平台后端见 [Flash 与复合 ASR](docs/flash.md)。
+在开工确认单中选择 `flash` 可启用批量短句翻译和两轮质检。所有模式都可单独开启复合 ASR。主模型置信度偏低、轻声空白、左右声道疑似重叠，以及翻译和 QC 标出的误听疑点，都可触发第二模型局部复听。三个阶段共享每轨预算，默认 120 秒。候选留给人工核对，日文主稿和时间轴保持不变。配置、阈值和跨平台后端见 [Flash 与复合 ASR](docs/flash.md)。
 
 ## oMLX 工序切换
 

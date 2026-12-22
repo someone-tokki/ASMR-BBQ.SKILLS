@@ -143,6 +143,8 @@ python scripts/asmr_subtitle.py resume "$WORK_DIR" --finalize
 
 校验时生成 `listening_review.json`。核对 `listening_count` 和 `stale_evidence`。旧报告和日文摘要不符时，重新做台本比对或声道检测。带编号的疑点会触发双轮 QC 的深检窗口。缺少对应字幕的声道活动只进入复听清单。台本文件更新后需重新运行比对。
 
+启用[复合 ASR](flash.md)后，`resume --until-review` 可依次执行 `composite-asr`、`translation-asr` 和 `qc-asr`。后两个阶段只处理有对应疑点的轨道。查看 `status` 中的 `composite_asr.secondary_seconds` 和 `review_windows` 了解已用秒数和待核对区间数。QC 后的候选单独列在 `qc_review.md` 和 `qc_review_items.json`，不会使同一批 QC 失效。
+
 ## 学习整理
 
 确认没有待修正项后，按用户选择运行一次 `resume --learning`。`skip` 只写项目记录，`agent-assisted` 或 `user-review` 生成候选审核包。任何选项都不会自动批准长期规则。另见[学习库指南](learning_library_guide.md)。

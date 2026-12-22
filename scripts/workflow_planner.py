@@ -8,7 +8,7 @@ from asr_resume import current_srt_hash, source_matches, srt_is_complete
 from check_preflight import load_profile, validate
 from export_final_subtitles import preview_delivery
 from media_inputs import is_video, VIDEO_AUDIO_STREAM
-from qc_evidence import listening_report
+from qc_evidence import listening_report, window_key
 from subtitle_io import checked_srt
 from subtitle_memory import memory_for
 from track_scope import approved_stems, project_paths
@@ -219,6 +219,10 @@ def inspect_project(root, *, fast=False, audio_digest=None):
     if any(i.level == "error" for i in issues):
         state.update(validation="errors", next="Repair JA/ZH alignment")
         return state
+    pending = state.get("composite_asr", {}).get("translation_pending")
+    if pending:
+        state.update(next="translation-asr", feedback_key=pending)
+        return state
     inputs = hashes(ja_files + zh_files)
     listening = listening or listening_report(root, ja_files)
     state.update(listening_count=listening["count"], stale_evidence=listening["stale"])
@@ -244,6 +248,26 @@ def inspect_project(root, *, fast=False, audio_digest=None):
     else:
         action = qc_action(root, stage, inputs, dependency)
         state.update(action)
+        if profile.get("composite_asr") and action.get("next") != "qc":
+            # QC output can request evidence for review. Never feed that output
+            # into the checks or QC dependency that produced the same report.
+            from asr_feedback import feedback_plan, verified_feedback
+            summary = dict(state["composite_asr"])
+            plan = feedback_plan(root, "qc", ja_files, summary, summary.get("translation_sha256"))
+            feedback = verified_feedback(root, plan)
+            if plan and not feedback:
+                state.update(next="qc-asr", feedback_key=digest(plan))
+                return state
+            if feedback:
+                tracks = feedback["tracks"].values()
+                queued = {(stem, window_key(item)) for stem, track in listening["tracks"].items()
+                          for item in track["items"] if item["reason"] == "composite_asr"}
+                count = sum((stem, window_key(w)) not in queued for stem, track in feedback["tracks"].items()
+                            for w in track["windows"])
+                summary.update(qc_report="composite_asr/qc.json", qc_sha256=feedback["sha256"],
+                               review_windows=summary["review_windows"] + count,
+                               secondary_seconds=round(summary["secondary_seconds"] + sum(t["seconds"] for t in tracks), 3))
+                state.update(composite_asr=summary, listening_count=state["listening_count"] + count)
         if action.get("next") == "qc" and stage["backend"] == "mcp":
             state["manual_tool"] = stage["tool"]
         if state["qc"] != "complete":
@@ -293,13 +317,16 @@ def proof(root):
                                       "qc_review_items.json", "qc_closure_report.json", "qc_manual_review.json")]
     if read_if(root / "qc_report.json.status.json").get("tier") != "mcp":
         paths.append(root / "qc_report_chunks/manifest.json")
+    if (root / "qc_review_items.json").is_file() and any(
+            row.get("asr_feedback_sha256") for row in read_json(root / "qc_review_items.json")):
+        paths.append(root / "composite_asr/qc.json")
     return hashes(paths) if all(p.is_file() for p in paths) else {}
 
 
 def status(root, *, fast=False, audio_digest=None):
     state = inspect_project(root, fast=fast, audio_digest=audio_digest)
     next_step = state["next"]
-    known = {"init", "asr", "composite-asr", "translate", "validate", "confirm-translation", "qc", "review",
+    known = {"init", "asr", "composite-asr", "translation-asr", "qc-asr", "translate", "validate", "confirm-translation", "qc", "review",
              "apply", "export", "learning", "done"}
     action = next_step if next_step in known else "blocked"
     state.update(action=action, requires_confirmation=action in {

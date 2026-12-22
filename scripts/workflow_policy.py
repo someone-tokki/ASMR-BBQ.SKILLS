@@ -81,7 +81,8 @@ def qc_dependencies(root, profile, ja_files, zh_files, *, memory=None, flags_dir
     memory = memory or memory_for(root, stage)
     patterns = rules_for_scan() if patterns is None else patterns
     listening = listening or listening_report(root, ja_files, profile)
-    if listening.get("composite_asr", {}).get("status") == "pending":
+    secondary = listening.get("composite_asr", {})
+    if secondary.get("status") == "pending" or secondary.get("translation_pending"):
         raise ValueError("Run composite ASR before QC")
     evidence = {}
     ja_map = {p.name.removesuffix(".ja.asr.srt"): p for p in ja_files}

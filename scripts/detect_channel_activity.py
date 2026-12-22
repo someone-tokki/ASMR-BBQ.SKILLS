@@ -47,7 +47,18 @@ def format_time(seconds: float) -> str:
     return format_srt_timestamp(timedelta(seconds=max(0.0, seconds))).replace(",", ".")
 
 
-def read_pcm_frames(path: Path, *, frame_seconds: float) -> tuple[list[tuple[float, float, int, int]], float]:
+def stereo_similarity(raw):
+    """Absolute correlation distinguishes a panned copy from different channel signals."""
+    left = right = cross = 0
+    for offset in range(0, len(raw), 32):
+        a, b = struct.unpack_from("<hh", raw, offset)
+        left += a * a
+        right += b * b
+        cross += a * b
+    return abs(cross) / math.sqrt(left * right) if left and right else 1.0
+
+
+def read_pcm_frames(path: Path, *, frame_seconds: float, correlations=None) -> tuple[list[tuple[float, float, int, int]], float]:
     frames: list[tuple[float, float, int, int]] = []
     with wave.open(path.as_posix(), "rb") as wav:
         if wav.getnchannels() != 2 or wav.getsampwidth() != 2:
@@ -62,6 +73,8 @@ def read_pcm_frames(path: Path, *, frame_seconds: float) -> tuple[list[tuple[flo
                 break
             start = cursor / rate
             end = min(total_frames, cursor + step) / rate
+            if correlations is not None:
+                correlations.append(stereo_similarity(raw))
             left_rms, right_rms = stereo_rms(raw)
             frames.append((start, end, left_rms, right_rms))
             cursor += step

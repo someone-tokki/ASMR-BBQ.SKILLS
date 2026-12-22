@@ -136,8 +136,13 @@ def checked_issues(rows, indexes, qc_pass):
         if (not isinstance(row, dict) or type(row.get("i")) is not int or row["i"] not in indexes
                 or any(not isinstance(row.get(k), str) or not row[k].strip() for k in ("problem", "suggest"))):
             raise ValueError("Malformed or out-of-scope QC issue")
-        result.append({"i": row["i"], "problem": row["problem"].strip(),
-                       "suggest": row["suggest"].strip(), "qc_pass": qc_pass})
+        issue = {"i": row["i"], "problem": row["problem"].strip(),
+                 "suggest": row["suggest"].strip(), "qc_pass": qc_pass}
+        if "asr_uncertain" in row:
+            if type(row["asr_uncertain"]) is not bool:
+                raise ValueError("asr_uncertain must be a boolean")
+            issue["asr_uncertain"] = row["asr_uncertain"]
+        result.append(issue)
     return result
 
 
@@ -429,6 +434,10 @@ def main() -> int:
     chunk_dir = Path(args.chunk_dir) if args.chunk_dir else default_chunk_dir(out)
     flags_dir = Path(args.flags_dir) if args.flags_dir else zh_dir
     context = read_context(args.context, args.context_file)
+    if profile.get("composite_asr"):
+        context += ("\n即使日文通顺，若有同音误听、漏词、多人重叠或噪音误识别的具体迹象，请报告该编号，"
+                    "在问题对象中加布尔字段 asr_uncertain=true，在 problem 中说明疑点。"
+                    "听不到原音时不要猜词，可沿用当前译文作为 suggest。仅有中文措辞或风格问题时不要标记。")
     settings = {k: getattr(args, k) for k in (
         "model", "base_url", "chunk_mode", "qc_tier", "chunk_size", "min_chunk_size", "max_chunk_size",
         "target_chars", "hard_chars", "context_halo", "deep_neighbor_window", "deep_hard_chars",

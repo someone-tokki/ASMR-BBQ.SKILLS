@@ -277,6 +277,9 @@ def archive_review(root):
     parent = root / "qc_history"
     parent.mkdir(exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="review_", dir=parent))
+    feedback = root / "composite_asr/qc.json"
+    if feedback.is_file():
+        feedback.rename(folder / "qc_audio_feedback.json")
     for name in ("manifest.json", "plan.json"):
         source = root / "qc_report_chunks" / name
         if source.is_file():
@@ -305,9 +308,11 @@ def resume(root, args, state=None):
     paired = ["--asr-dir", ja, "--zh-dir", zh]
     if action == "asr":
         run_asr(root, profile, ja, args)
-    elif action == "composite-asr":
+    elif action in {"composite-asr", "translation-asr", "qc-asr"}:
         from composite_asr import run
-        run(root, profile, visible_files(ja, "*.ja.asr.srt"))
+        phase = {"composite-asr": "primary", "translation-asr": "translation", "qc-asr": "qc"}[action]
+        run(root, profile, visible_files(ja, "*.ja.asr.srt"), phase=phase,
+            expected=state.get("feedback_key"), switch_timeout=args.switch_timeout, manage=not args.no_omlx_switch)
     elif action == "confirm-translation":
         if not args.accept_existing_translation:
             raise SystemExit("Verify the source and contents of existing translations, then resume --accept-existing-translation")
@@ -345,7 +350,9 @@ def resume(root, args, state=None):
     elif action == "validate":
         run_checks(root, ja, zh, state["checks_token"])
     elif action == "review":
-        tool("review_qc_report", report, *paired, "--out", root / "qc_review.md", "--json-out", review)
+        feedback = state.get("composite_asr", {}).get("qc_sha256")
+        flags = ["--feedback-sha256", feedback] if feedback else []
+        tool("review_qc_report", report, *paired, "--out", root / "qc_review.md", "--json-out", review, *flags)
     elif action == "apply":
         apply_review(root, state, profile, ja, zh, commit=args.apply)
     elif action == "export":

@@ -21,7 +21,7 @@ Use this skill to run an agent-led Japanese ASMR subtitle workflow. The agent is
 4. For platform/backend decisions, read `docs/platform_compatibility.md`.
 5. Before any production ASR, translation, or QC model call, read `docs/preflight_confirmation.md`.
 6. For stereo/multi-speaker ASMR ASR gap recovery, read `docs/channel_recovery.md`.
-   For Flash or automatic secondary recognition (复合 ASR), also read `docs/flash.md`. Use the unified CLI so detection runs before translation. Confirm the two choices independently and preserve the approved primary transcript.
+   For Flash or automatic secondary recognition (复合 ASR), also read `docs/flash.md`. Confirm these choices independently. Use the unified CLI to check audio and segment confidence before translation, then follow up on translation and QC flags within the shared per-track budget. Inspect `listening_review.json` and any secondary candidates in `qc_review.md` against the audio. Preserve the approved transcript and timing. A secondary candidate alone cannot establish an approved correction.
 7. When the user asks what this Skill can do or how to request work, refer them to `docs/user_guide.md`.
 8. For long-running repository work inside this development repo, append concise recovery notes to `docs/implementation_log.md`. This log is development-only and should not be copied into a packaged Skill unless explicitly requested.
 

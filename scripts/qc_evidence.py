@@ -5,11 +5,15 @@ from bisect import bisect_right
 from pathlib import Path
 
 from subtitle_io import checked_srt
-from workflow_io import file_digest, read_json
+from workflow_io import digest, file_digest, read_json
 
 
 def optional(path):
     return read_json(path) if path.is_file() else {}
+
+
+def window_key(window):
+    return window["start"], window["end"], tuple(window["channels"])
 
 
 def listening_report(root: Path, ja_files, profile=None, *, fast=False, audio_digest=file_digest):
@@ -78,22 +82,41 @@ def listening_report(root: Path, ja_files, profile=None, *, fast=False, audio_di
         if report is None:
             result["composite_asr"] = {"status": "pending"}
             return result
-        pending = 0
-        for stem, track in report["tracks"].items():
-            for window in track["windows"]:
-                if window["decision"] == "agreement":
-                    continue
-                entry = result["tracks"].setdefault(stem, {
-                    "ja_sha256": report["inputs"]["ja"][stem + ".ja.asr.srt"], "indexes": [], "items": []})
-                entry["items"].append({"reason": "composite_asr", **window})
-                entry["indexes"] = sorted(set(entry["indexes"]).union(window["indexes"]))
-                pending += 1
+        from asr_feedback import feedback_plan, verified_feedback
+        plan = feedback_plan(root, "translation", ja_files, report)
+        extra = verified_feedback(root, plan)
+        summary = {"status": "complete", "review_windows": 0, "secondary_seconds": 0,
+                   "report": "composite_asr/report.json", "sha256": report["sha256"]}
+        if plan and not extra:
+            summary["translation_pending"] = digest(plan)
+        if extra:
+            summary["translation_sha256"] = extra["sha256"]
+            summary["translation_report"] = "composite_asr/translation.json"
+        queued = {}
+        for data in (report, extra):
+            if not data:
+                continue
+            for stem, track in data["tracks"].items():
+                summary["secondary_seconds"] += track["seconds"]
+                for window in track["windows"]:
+                    if window["decision"] == "agreement":
+                        continue
+                    key = stem, window_key(window)
+                    if key in queued:
+                        item = queued[key]
+                        item["reasons"] = sorted(set(item["reasons"]).union(window["reasons"]))
+                        continue
+                    entry = result["tracks"].setdefault(stem, {
+                        "ja_sha256": report["inputs"]["ja"][stem + ".ja.asr.srt"], "indexes": [], "items": []})
+                    queued[key] = {"reason": "composite_asr", **window}
+                    entry["items"].append(queued[key])
+                    entry["indexes"] = sorted(set(entry["indexes"]).union(window["indexes"]))
+                    summary["review_windows"] += 1
         for entry in result["tracks"].values():
             entry["items"].sort(key=lambda item: item["start"])
-        result["count"] += pending
-        result["composite_asr"] = {"status": "complete", "review_windows": pending,
-                                   "secondary_seconds": round(sum(t["seconds"] for t in report["tracks"].values()), 3),
-                                   "report": "composite_asr/report.json", "sha256": report["sha256"]}
-        if pending:
-            result["composite_asr"]["review_note"] = "请复听候选区间，分辨台词、呼吸和音效。日文主稿未改动。"
+        result["count"] += summary["review_windows"]
+        summary["secondary_seconds"] = round(summary["secondary_seconds"], 3)
+        result["composite_asr"] = summary
+        if summary["review_windows"]:
+            summary["review_note"] = "请复听候选区间，分辨台词、呼吸和音效。日文主稿未改动。"
     return result

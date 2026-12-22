@@ -36,6 +36,7 @@ LMSTUDIO_BASE_URL = "http://127.0.0.1:1234/v1"
 REQUIRED_SCRIPTS = [
     "apply_qc_decisions.py",
     "asmr_subtitle.py",
+    "asr_feedback.py",
     "asr_resume.py",
     "asr_segments.py",
     "batch_transcribe_mlx.py",

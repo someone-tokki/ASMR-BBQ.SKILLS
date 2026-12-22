@@ -12,6 +12,7 @@ import test_pipeline as t
 from test_pipeline import invoke
 import asmr_subtitle as cli
 import chat_provider as provider
+import composite_asr as secondary
 import prepare_model_stage as stage
 
 
@@ -42,6 +43,20 @@ class Transport(unittest.TestCase):
 
     def check_models(self):
         return t.env.check_api({}, base_url_arg=BASE, api_key="private-token", timeout=1, skip_api=False)[0]
+
+    def test_secondary_audio_rejects_proxy_and_redirect(self):
+        calls = []
+        def receive(req):
+            calls.append((req.host, req.get_method(), req.get_header("Authorization")))
+            return response(302, b"private-token")
+        with patch.dict("os.environ", SECONDARY_ASR_API_KEY="private-token"), \
+             patch.object(urllib.request, "getproxies", return_value={"http": "http://proxy.invalid:9090"}), \
+             patch.object(urllib.request, "proxy_bypass", return_value=False), \
+             patch.object(urllib.request.HTTPHandler, "http_open", side_effect=receive):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 302") as caught:
+                secondary.recognize_api(self.audio, {"base_url": BASE, "model": "second"})
+        self.assertNotIn("private-token", str(caught.exception))
+        self.assertEqual(calls, [("127.0.0.1:8123", "POST", "Bearer private-token")])
 
     def test_no_loopback_proxy(self):
         hosts = []

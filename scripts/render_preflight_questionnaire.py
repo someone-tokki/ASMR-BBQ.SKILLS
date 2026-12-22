@@ -113,8 +113,8 @@ def render(project_root: Path, source_root: Path, scope: dict[str, Any], source:
         asr_options = [
             "- **主 ASR** 复用已有日文稿（`reuse_existing`），或填写新转写的后端、模型和 API 地址（如适用）。",
             "- **复合 ASR 自动判断**（`composite_asr.enabled`）所有模式都可选，默认关（`false`）。",
-            "  - 开（`true`）时只复听疑似漏句、重复或声道异常的片段。仅生成候选，保留主稿和时间轴。",
-            "  - 请填不同的第二模型、后端和每轨复听上限（`max_seconds`，默认 120 秒，左右声道分别累计）。",
+            "  - 开（`true`）时按置信度、轻声空白、声道重叠、漏句、重复及翻译和 QC 的疑点复听。仅生成候选，保留主稿和时间轴。",
+            "  - 请填不同的第二模型、后端和每轨复听上限（`max_seconds`，默认 120 秒，三个阶段共用，左右声道分别累计）。",
             "  - 可选 `mlx_whisper`（Apple 芯片 Mac）、`faster-whisper`（如 Windows）、`python-whisper` 或 `local-asr-api`（需本机回环地址）。",
         ]
         example_asr = "主 ASR 用 [后端、模型、地址]，复合 ASR 开，复听用 [后端、第二模型、可选本机地址]，每轨 120 秒"
