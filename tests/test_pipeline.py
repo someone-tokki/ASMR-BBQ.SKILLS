@@ -305,9 +305,16 @@ class Workflow(unittest.TestCase):
         record = cache.prepare_file(self.audio, prepared, segment_sec=20, overlap_sec=1,
                                     normalize=True, output_format="mp3", force=False)
         path = Path(record["normalized_audio"])
+        self.assertEqual(record["normalized_audio"], path.resolve().as_posix())
+        cached = cache.prepare_file(self.audio, prepared, segment_sec=20, overlap_sec=1,
+                                    normalize=True, output_format="mp3", force=False)
+        self.assertEqual(cached["normalize_status"], "cached")
         unknown = path.parent / "normalized_16k_original.mp3"
-        unknown.write_bytes(b"preserve")
-        with patch.object(audio_api, "transcribe", return_value=TRANSCRIPT):
+        unknown.write_bytes(path.read_bytes())
+        with patch.object(audio_api, "transcribe", return_value=TRANSCRIPT) as model:
+            with self.assertRaisesRegex(SystemExit, "Unverified ASR cache"):
+                invoke(audio_api, unknown, *self.asr_args[1:])
+            model.assert_not_called()
             invoke(audio_api, path, *self.asr_args[1:])
         self.assertTrue(self.ja_file.is_file())
         invoke(cache, self.work, "--cache-dir", prepared, "--cleanup-mp3")

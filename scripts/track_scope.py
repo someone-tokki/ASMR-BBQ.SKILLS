@@ -107,7 +107,7 @@ def inputs_for(profile: dict, audio: Path) -> list[str]:
         from workflow_io import file_digest
         record = read_json(path.parent / "segments.json")
         original = Path(record["source_audio"])
-        if (str(path) != record["normalized_audio"] or record["normalized_sha256"] != file_digest(path)
+        if (path.as_posix() != record["normalized_audio"] or record["normalized_sha256"] != file_digest(path)
                 or record["source_sha256"] != file_digest(original)):
             raise SystemExit("Unverified ASR cache")
         path = original

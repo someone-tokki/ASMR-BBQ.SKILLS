@@ -124,7 +124,7 @@ def prepare_file(audio: Path, cache_root: Path, *, segment_sec: float, overlap_s
     source_hash = file_digest(audio)
     normalize_status = "not_requested"
     if normalize:
-        if normalized.exists() and (prior.get("normalized_audio") != str(normalized) or
+        if normalized.exists() and (prior.get("normalized_audio") != normalized.as_posix() or
                                     prior.get("normalized_sha256") != file_digest(normalized)):
             raise ValueError(f"Refusing to replace unverified cache: {normalized}")
         normalize_status = normalize_audio(audio, normalized, force=force or prior.get("source_sha256") != source_hash,
@@ -180,7 +180,7 @@ def main() -> int:
                 if (meta.parent.name == f"{safe_stem(source)}__{digest(str(source))[:10]}_mp3"
                         and prepared.is_file() and not prepared.is_symlink()
                         and prepared.resolve().is_relative_to(cache_root.resolve())
-                        and str(prepared.resolve()) == record.get("normalized_audio")
+                        and prepared.resolve().as_posix() == record.get("normalized_audio")
                         and file_digest(prepared) == record.get("normalized_sha256")):
                     prepared.unlink()
                     removed += 1
